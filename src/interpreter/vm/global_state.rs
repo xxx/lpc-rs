@@ -104,6 +104,8 @@ pub struct GlobalState {
     /// Pure compiled patterns shared by regex efuns, outside transactional state.
     pub(crate) regex_cache: super::regex_cache::RegexCache,
 
+    pub(crate) editor_saves: stm::VarId,
+
     /// Transactional native TCP resources; physical transport is attached separately.
     pub sockets: crate::interpreter::sockets::Sockets,
 }
@@ -136,6 +138,7 @@ impl GlobalState {
             registry: Default::default(),
             updates: Default::default(),
             regex_cache: Default::default(),
+            editor_saves: stm::VarId::new(),
             sockets,
         }
     }

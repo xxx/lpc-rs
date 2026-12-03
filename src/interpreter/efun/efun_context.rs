@@ -515,8 +515,7 @@ impl<'task, const N: usize> EfunContext<'task, N> {
             .txn()
             .with(|t| t.read_connection(process.connection.id));
         if let Some(connection) = connection {
-            self.txn()
-                .with(|t| t.write_connection(process.connection.id, None));
+            self.txn().with(|t| t.bind_connection(&process, None));
             self.record_effect(Effect::Disconnect {
                 connection,
                 message: None,
@@ -529,6 +528,7 @@ impl<'task, const N: usize> EfunContext<'task, N> {
         }
         ActorRules::new(self.txn(), &process).clear();
         self.txn().with(|t| {
+            t.drop_var(process.editor.id);
             t.remove_object(var_id, process.clone());
             t.mark_presence_changed();
             if process.is_clone() {

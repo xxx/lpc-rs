@@ -489,14 +489,18 @@ impl Committer {
 
     fn can_sweep(value: &WorldValue) -> bool {
         match value {
-            WorldValue::Process(_) | WorldValue::Connection(_) | WorldValue::Rules(_) => false,
+            WorldValue::Process(_)
+            | WorldValue::Connection(_)
+            | WorldValue::Rules(_)
+            | WorldValue::EditorSaves(_) => false,
             WorldValue::Ref(_)
             | WorldValue::Array(_)
             | WorldValue::Class(_)
             | WorldValue::Mapping(_)
             | WorldValue::Image(_)
             | WorldValue::Snoop(_)
-            | WorldValue::Socket(_) => true,
+            | WorldValue::Socket(_)
+            | WorldValue::Editor(_) => true,
         }
     }
 
@@ -523,7 +527,7 @@ impl Committer {
                 work.push(MarkWork::Process(process.clone()));
             }
             WorldValue::Image(image) => work.push(MarkWork::Image(image.clone())),
-            WorldValue::Snoop(_) => {}
+            WorldValue::Snoop(_) | WorldValue::Editor(_) | WorldValue::EditorSaves(_) => {}
             WorldValue::Socket(value) => match value.as_ref() {
                 crate::interpreter::sockets::Value::Index(index) => {
                     work.extend(
@@ -689,9 +693,13 @@ impl Committer {
         let origin = changeset.origin.clone();
         let publications = std::mem::take(&mut changeset.system_publications);
         let socket_publications = std::mem::take(&mut changeset.socket_publications);
+        let editor_publications = std::mem::take(&mut changeset.editor_publications);
         let new_snapshot = self.snapshot.apply(new_version, changeset);
         self.snapshot = new_snapshot;
         for publication in publications {
+            publication.apply();
+        }
+        for publication in editor_publications {
             publication.apply();
         }
         for publication in socket_publications {

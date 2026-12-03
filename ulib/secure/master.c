@@ -108,6 +108,8 @@ int valid_read(string path, string func, object caller, string program) {
  * Authorise filesystem changes and source for compile_string() or syntax_tree().
  * path is the canonical in-game target, func names the operation, caller
  * requested it, and program defines the requesting code.
+ * For func="ed", the save command runs later with the editing player as
+ * this_player() and previous_object(), and caller/program from the opener.
  * Return 0 for every request: guest names and conversations are not saved,
  * and loading game code must not also grant permission to supply new code.
  * The same deny-by-default policy applies when this hook is omitted.

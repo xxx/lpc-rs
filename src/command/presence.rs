@@ -580,7 +580,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        run_command_line(&template, stationary_proc, "wave".into())
+        run_command_line(&template, stationary_proc, "wave".into(), None)
             .await
             .unwrap();
         assert_eq!(

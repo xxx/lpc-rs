@@ -57,10 +57,14 @@ pub async fn dispatch(ctx: &TaskContext, actor: Arc<Process>, line: &str) -> Res
 pub(crate) async fn dispatch_from_connection(
     ctx: &TaskContext,
     actor: Arc<Process>,
+    connection: Option<&Arc<crate::telnet::connection::Connection>>,
     line: &str,
 ) -> Result<Outcome> {
     if !actor.is_live(ctx.txn()) {
         return Ok(Outcome::Unhandled);
+    }
+    if crate::interpreter::editor::dispatch(ctx, &actor, connection, line).await? {
+        return Ok(Outcome::Handled);
     }
     if actor.commands_enabled(ctx.txn()) {
         return dispatch(ctx, actor, line).await;

@@ -78,8 +78,8 @@ pub async fn exec<const N: usize>(context: &mut EfunContext<'_, N>) -> Result<()
             crate::interpreter::snooping::retire_target(t, &old_ob);
             crate::interpreter::snooping::retire_target(t, &new_ob);
         });
-        txn.with(|t| t.write_connection(new_ob.connection.id, Some(connection.clone())));
-        txn.with(|t| t.write_connection(old_ob.connection.id, None));
+        txn.with(|t| t.bind_connection(&new_ob, Some(connection.clone())));
+        txn.with(|t| t.bind_connection(&old_ob, None));
 
         context.record_effect(Effect::Exec {
             new_process: new_ob.clone(),

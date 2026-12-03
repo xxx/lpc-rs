@@ -177,7 +177,7 @@ impl AttemptBody for AttachBody {
                 .is_some_and(|held| Arc::ptr_eq(&held, &self.connection))
         {
             crate::interpreter::snooping::retire_target(&mut txn, &old);
-            txn.write_connection(old.connection.id, None);
+            txn.bind_connection(&old, None);
         }
 
         // The connection currently bound to `process`; the handover
@@ -188,8 +188,10 @@ impl AttemptBody for AttachBody {
             .is_some_and(|held| Arc::ptr_eq(held, &self.connection))
         {
             crate::interpreter::snooping::retire_target(&mut txn, &self.process);
+            txn.bind_connection(&self.process, Some(self.connection.clone()));
+        } else {
+            txn.write_connection(self.process.connection.id, Some(self.connection.clone()));
         }
-        txn.write_connection(self.process.connection.id, Some(self.connection.clone()));
 
         txn.record_effect(Effect::Exec {
             new_process: self.process.clone(),
@@ -263,7 +265,7 @@ impl AttemptBody for DetachBody<'_> {
             .is_some_and(|held| Arc::ptr_eq(&held, &self.connection));
         if self.held {
             crate::interpreter::snooping::retire_target(&mut txn, &self.process);
-            txn.write_connection(self.process.connection.id, None);
+            txn.bind_connection(&self.process, None);
         }
         self.attempt = Some(txn);
         Ok(Some(live))

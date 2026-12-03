@@ -4,6 +4,7 @@ use lpc_rs_core::null_mode::NullMode;
 use std::{
     collections::{HashMap, HashSet},
     marker::PhantomData,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicU64},
 };
 
@@ -13,6 +14,7 @@ use lpc_rs_errors::{LpcError, Result, span::Span};
 use crate::{
     command::registry::RuleList,
     interpreter::{
+        editor::Editor,
         file_view::{FileMetadata, PendingDirectoryView, PendingEntryView},
         function_type::function_ptr::{FunctionPtr, ResolvedCall},
         lpc_array::LpcArray,
@@ -46,7 +48,7 @@ pub use committer::CommitterStats;
 pub(crate) use committer::{CommitProtocol, Committer, GcPassReply, LiveSnapshot, WorldRoot};
 pub use committer::{GcRefused, GcReport};
 pub(crate) use diagnostics::{CommitOrigin, Conflict};
-pub(crate) use effects::{CallOutSchedule, Effect, PendingFileOp, flush_effects};
+pub(crate) use effects::{CallOutSchedule, Effect, PendingFileOp, flush_effects, replace_file};
 pub(crate) use merge::MergeOp;
 #[cfg(test)]
 pub(crate) use retry::AttemptTelemetry;
@@ -458,6 +460,66 @@ impl Transaction {
         }
     }
 
+    pub(crate) fn read_editor(&mut self, id: VarId) -> Option<Arc<Editor>> {
+        match self.read_value(id)? {
+            WorldValue::Editor(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn write_editor(&mut self, id: VarId, editor: Editor) {
+        self.changeset
+            .write(id, WorldValue::Editor(Arc::new(editor)));
+    }
+
+    fn editor_saves(&mut self, id: VarId) -> Arc<HashSet<PathBuf>> {
+        match self.read_value(id) {
+            Some(WorldValue::EditorSaves(paths)) => paths,
+            _ => Arc::default(),
+        }
+    }
+
+    pub(crate) fn reserve_editor_save(&mut self, id: VarId, path: &Path) -> bool {
+        let mut paths = self.editor_saves(id);
+        if paths.contains(path) {
+            return false;
+        }
+        Arc::make_mut(&mut paths).insert(path.to_owned());
+        self.changeset.write(id, WorldValue::EditorSaves(paths));
+        true
+    }
+
+    pub(crate) fn publish_editor_save(
+        &mut self,
+        save: Arc<crate::interpreter::editor::Publication>,
+    ) {
+        self.changeset.editor_publications.push(save);
+    }
+
+    pub(crate) fn release_editor_save(&mut self, id: VarId, path: &Path) {
+        let mut paths = self.editor_saves(id);
+        Arc::make_mut(&mut paths).remove(path);
+        if paths.is_empty() {
+            self.drop_var(id);
+        } else {
+            self.changeset.write(id, WorldValue::EditorSaves(paths));
+        }
+    }
+
+    pub(crate) fn bind_connection(
+        &mut self,
+        process: &Process,
+        connection: Option<Arc<Connection>>,
+    ) {
+        if self
+            .read_editor(process.editor.id)
+            .is_some_and(|editor| editor.prompt().is_some())
+        {
+            self.drop_var(process.editor.id);
+        }
+        self.write_connection(process.connection.id, connection);
+    }
+
     /// Write the connection-binding cell: the `Connection` attached to a
     /// `Process`, or `None` to clear it. The `Connection` is held strongly so
     /// it stays alive between this write and the commit that makes it
@@ -545,6 +607,46 @@ impl Transaction {
             .iter()
             .filter_map(|e| e.pending_file_op(server))
             .collect()
+    }
+
+    pub(crate) fn bounded_file_ops(
+        &self,
+        server: &Path,
+        limit: usize,
+    ) -> std::io::Result<(bool, Vec<PendingFileOp>)> {
+        let reset = self.effects.iter().rposition(|effect| {
+            effect.affects_file(server)
+                && matches!(
+                    effect,
+                    Effect::WriteFile { .. }
+                        | Effect::RemoveFile { .. }
+                        | Effect::CreateDir { .. }
+                        | Effect::RemoveDir { .. }
+                        | Effect::Rename { .. }
+                )
+        });
+        let mut budget = limit;
+        let ops = self.effects[reset.unwrap_or(0)..]
+            .iter()
+            .filter(|effect| effect.affects_file(server))
+            .filter_map(|effect| {
+                let bytes = match effect {
+                    Effect::WriteFile { contents, .. }
+                    | Effect::AppendFile { contents, .. }
+                    | Effect::ReplaceChars { contents, .. } => contents.len(),
+                    Effect::WriteBytes { contents, .. } => contents.len(),
+                    _ => 0,
+                };
+                let Some(remaining) = budget.checked_sub(bytes) else {
+                    return Some(Err(std::io::Error::other(
+                        "editor pending file data exceeds 1 MiB",
+                    )));
+                };
+                budget = remaining;
+                effect.pending_file_op(server).map(Ok)
+            })
+            .collect::<std::io::Result<_>>()?;
+        Ok((reset.is_some(), ops))
     }
 
     /// Inspect this attempt's size effects without cloning file payloads.

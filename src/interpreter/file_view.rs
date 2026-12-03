@@ -8,6 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use tokio::io::AsyncReadExt;
 
 use crate::{
     compiler::source_reader::{DiskSourceReader, SourceKind, SourceReader},
@@ -106,8 +107,61 @@ pub(crate) async fn read_through(txn: &TxnHandle, server: &Path) -> std::io::Res
     merge_pending(txn, server, on_disk(server).await?).await
 }
 
-async fn merge_pending(txn: &TxnHandle, server: &Path, mut seen: Seen) -> std::io::Result<Seen> {
-    for op in txn.with(|t| t.pending_file_ops(server)) {
+async fn merge_pending(txn: &TxnHandle, server: &Path, seen: Seen) -> std::io::Result<Seen> {
+    apply_pending(txn.with(|t| t.pending_file_ops(server)), seen, None).await
+}
+
+pub(crate) async fn read_through_bounded(
+    txn: &TxnHandle,
+    server: &Path,
+    limit: usize,
+) -> std::io::Result<Seen> {
+    let (reset, ops) = txn.with(|t| t.bounded_file_ops(server, limit))?;
+    let initial = if reset {
+        Seen::Missing
+    } else {
+        on_disk_bounded(server, limit).await?
+    };
+    apply_pending(ops, initial, Some(limit)).await
+}
+
+pub(crate) async fn on_disk_bounded(server: &Path, limit: usize) -> std::io::Result<Seen> {
+    let metadata = match tokio::fs::symlink_metadata(server).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Seen::Missing),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_dir() {
+        return Ok(Seen::Dir);
+    }
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(Error::other(
+            "editor requires a regular text file of at most 1 MiB",
+        ));
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(server)
+        .await?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    check_limit(Some(limit), bytes.len())?;
+    Ok(Seen::File(bytes))
+}
+
+fn check_limit(limit: Option<usize>, length: usize) -> std::io::Result<()> {
+    if limit.is_some_and(|limit| length > limit) {
+        return Err(Error::other("editor file exceeds 1 MiB"));
+    }
+    Ok(())
+}
+
+async fn apply_pending(
+    ops: Vec<PendingFileOp>,
+    mut seen: Seen,
+    limit: Option<usize>,
+) -> std::io::Result<Seen> {
+    for op in ops {
         seen = match op {
             PendingFileOp::Replace(contents) => Seen::File(contents.into_bytes()),
             PendingFileOp::Append(contents) => {
@@ -115,16 +169,21 @@ async fn merge_pending(txn: &TxnHandle, server: &Path, mut seen: Seen) -> std::i
                     Seen::File(bytes) => bytes,
                     _ => Vec::new(),
                 };
+                check_limit(limit, bytes.len().saturating_add(contents.len()))?;
                 bytes.extend_from_slice(contents.as_bytes());
                 Seen::File(bytes)
             }
             PendingFileOp::Remove | PendingFileOp::RemoveDir => Seen::Missing,
             PendingFileOp::MakeDir => Seen::Dir,
-            PendingFileOp::CopyOf(from) => on_disk(from.server()).await?,
+            PendingFileOp::CopyOf(from) => match limit {
+                Some(limit) => on_disk_bounded(from.server(), limit).await?,
+                None => on_disk(from.server()).await?,
+            },
             PendingFileOp::WriteBytes { start, contents } => match seen {
                 Seen::File(mut bytes) => {
                     let start = usize::try_from(start).unwrap_or(usize::MAX);
                     let end = start.saturating_add(contents.len());
+                    check_limit(limit, end)?;
                     if bytes.len() < end {
                         bytes.resize(end, 0);
                     }
@@ -141,6 +200,7 @@ async fn merge_pending(txn: &TxnHandle, server: &Path, mut seen: Seen) -> std::i
                         out.extend(chars.by_ref().take(start));
                         out.push_str(&contents);
                         out.extend(chars.skip(contents.chars().count()));
+                        check_limit(limit, out.len())?;
                         Seen::File(out.into_bytes())
                     }
                     Err(e) => Seen::File(e.into_bytes()),
@@ -169,6 +229,51 @@ mod tests {
         },
         test_support::{PERMISSIVE_MASTER, TempLib, temp_lib_config},
     };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_editor_views_skip_superseded_disk_and_limit_needed_sources() {
+        let root = TempLib::new("bounded-editor-file-view");
+        std::os::unix::fs::symlink("file", root.join("file")).unwrap();
+        let path = LibRoot::new(&*root).resolve("/file", "/").unwrap();
+        let txn = TxnHandle::empty();
+        txn.with(|txn| {
+            txn.record_effect(Effect::WriteFile {
+                path: path.clone(),
+                contents: "text".into(),
+            })
+        });
+        assert_eq!(
+            read_through_bounded(&txn, path.server(), 8).await.unwrap(),
+            Seen::File(b"text".to_vec())
+        );
+
+        let source = LibRoot::new(&*root).resolve("/source", "/").unwrap();
+        std::fs::File::create(source.server())
+            .unwrap()
+            .set_len(1024 * 1024 * 16)
+            .unwrap();
+        txn.with(|txn| {
+            txn.record_effect(Effect::Rename {
+                path: source,
+                to: path.clone(),
+            })
+        });
+        assert!(read_through_bounded(&txn, path.server(), 8).await.is_err());
+
+        txn.with(|txn| {
+            txn.record_effect(Effect::WriteFile {
+                path: path.clone(),
+                contents: "ok".into(),
+            });
+            txn.record_effect(Effect::WriteBytes {
+                path: path.clone(),
+                start: 1024 * 1024 * 16,
+                contents: vec![0],
+            });
+        });
+        assert!(read_through_bounded(&txn, path.server(), 8).await.is_err());
+    }
 
     #[derive(Debug)]
     struct SourceResult {

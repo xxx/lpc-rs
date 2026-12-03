@@ -117,7 +117,9 @@ pub(crate) enum Effect {
     /// A deferred call-out cancellation: a committed call out whose ID
     /// matches this one is removed from the queue at flush. A no-op if it
     /// is already gone (e.g. it already fired and removed itself).
-    CancelCallOut { id: u64 },
+    CancelCallOut {
+        id: u64,
+    },
 
     /// Cancel all work owned by the retired instance, including delayed scheduling.
     CancelProcessCallOuts(Arc<Process>),
@@ -152,6 +154,8 @@ pub(crate) enum Effect {
         contents: String,
     },
 
+    EditorSave(crate::interpreter::editor::Delivery),
+
     /// `write_bytes`'s overwrite from byte `start`, applied once the attempt commits.
     WriteBytes {
         path: ResolvedPath,
@@ -168,19 +172,27 @@ pub(crate) enum Effect {
 
     /// `shutdown(code)` committed: the main loop is told to leave with
     /// `code`.
-    Shutdown { code: i32 },
+    Shutdown {
+        code: i32,
+    },
 
     /// Start authorized recompilation only after the requesting attempt commits.
     ObjectUpdate(Arc<crate::interpreter::vm::object_update::UpdateRequest>),
 
     /// `rm`'s unlink, applied once the attempt commits.
-    RemoveFile { path: ResolvedPath },
+    RemoveFile {
+        path: ResolvedPath,
+    },
 
     /// `mkdir`'s directory creation, applied once the attempt commits.
-    CreateDir { path: ResolvedPath },
+    CreateDir {
+        path: ResolvedPath,
+    },
 
     /// `rmdir`'s empty-directory removal, applied once the attempt commits.
-    RemoveDir { path: ResolvedPath },
+    RemoveDir {
+        path: ResolvedPath,
+    },
 
     /// `rename`'s move to `to`, applied once the attempt commits.
     Rename {
@@ -366,23 +378,14 @@ impl Effect {
                 }
             }
             Self::WriteFile { path, contents } => {
-                let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let mut temp = path.server().as_os_str().to_owned();
-                temp.push(format!(".{n}.tmp"));
-                let temp = PathBuf::from(temp);
-                let written = async {
-                    tokio::fs::write(&temp, contents.as_bytes()).await?;
-                    tokio::fs::rename(&temp, path.server()).await
-                }
-                .await;
-                if let Err(e) = written {
-                    let _ = tokio::fs::remove_file(&temp).await;
+                if let Err(e) = replace_file(path.server(), &contents, None).await {
                     global_state
                         .config
                         .debug_log(format!("save file: {path}: {e}"))
                         .await;
                 }
             }
+            Self::EditorSave(delivery) => delivery.flush().await,
             Self::ObjectUpdate(request) => {
                 let id = request.id;
                 global_state.updates.enqueue(request.clone());
@@ -486,6 +489,45 @@ impl Effect {
     }
 }
 
+pub(crate) async fn replace_file(
+    path: &std::path::Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let (temp, mut file) = loop {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".{n}.tmp"));
+        let temp = PathBuf::from(temp);
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(permissions) = &permissions {
+            use std::os::unix::fs::PermissionsExt;
+            options.mode(permissions.mode() & 0o777);
+        }
+        match options.open(&temp).await {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = async {
+        file.write_all(contents.as_bytes()).await?;
+        file.flush().await?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).await?;
+        }
+        drop(file);
+        tokio::fs::rename(&temp, path).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    written
+}
+
 /// Deliver a batch of effects in order. The retry loop calls this after a
 /// successful commit; a rejected attempt's batch is never delivered.
 pub(crate) async fn flush_effects(global_state: &GlobalState, effects: Vec<Effect>) {
@@ -518,6 +560,7 @@ impl std::fmt::Debug for Effect {
             Self::Disconnect { message, .. } => f.debug_tuple("Disconnect").field(message).finish(),
             Self::AppendFile { path, .. } => f.debug_tuple("AppendFile").field(path).finish(),
             Self::WriteFile { path, .. } => f.debug_tuple("WriteFile").field(path).finish(),
+            Self::EditorSave(_) => f.write_str("EditorSave"),
             Self::WriteBytes { path, .. } => f.debug_tuple("WriteBytes").field(path).finish(),
             Self::ReplaceChars { path, .. } => f.debug_tuple("ReplaceChars").field(path).finish(),
             Self::Shutdown { code } => f.debug_tuple("Shutdown").field(code).finish(),
