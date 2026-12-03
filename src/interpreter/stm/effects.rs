@@ -15,7 +15,7 @@
 //! cell, so an effect can never observe end-of-transaction state.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -489,29 +489,45 @@ impl Effect {
     }
 }
 
-pub(crate) async fn replace_file(
-    path: &std::path::Path,
-    contents: &str,
-    permissions: Option<std::fs::Permissions>,
-) -> std::io::Result<()> {
-    let (temp, mut file) = loop {
-        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+async fn create_replacement(
+    path: &Path,
+    permissions: Option<&std::fs::Permissions>,
+    sequence: &AtomicU64,
+) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    use std::io::{Error, ErrorKind};
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if permissions.is_some() {
+        options.mode(0);
+    }
+    #[cfg(not(unix))]
+    let _ = permissions;
+
+    for _ in 0..32 {
+        let n = sequence.fetch_add(1, Ordering::Relaxed);
         let mut temp = path.as_os_str().to_owned();
         temp.push(format!(".{n}.tmp"));
         let temp = PathBuf::from(temp);
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(permissions) = &permissions {
-            use std::os::unix::fs::PermissionsExt;
-            options.mode(permissions.mode() & 0o777);
-        }
         match options.open(&temp).await {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
-    };
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "all temporary filenames are occupied",
+    ))
+}
+
+pub(crate) async fn replace_file(
+    path: &Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let (temp, mut file) = create_replacement(path, permissions.as_ref(), &NEXT_TEMP).await?;
     let written = async {
         file.write_all(contents.as_bytes()).await?;
         file.flush().await?;
@@ -873,6 +889,57 @@ mod tests {
             .await;
         }
         assert_eq!(std::fs::read_to_string(&server).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn replacement_skips_name_collisions_and_leaves_existing_entries_intact() {
+        let root = crate::test_support::TempLib::new("replacement-name-collision");
+        let destination = root.join("save");
+        let occupied = root.join("save.0.tmp");
+        std::fs::write(&occupied, "existing data").unwrap();
+        let (path, _) = create_replacement(&destination, None, &AtomicU64::new(0))
+            .await
+            .unwrap();
+        assert_eq!(path, root.join("save.1.tmp"));
+        assert_eq!(std::fs::read_to_string(occupied).unwrap(), "existing data");
+    }
+
+    #[tokio::test]
+    async fn replacement_retries_only_collisions_and_stops_when_names_are_exhausted() {
+        let root = crate::test_support::TempLib::new("replacement-failures");
+        let sequence = AtomicU64::new(0);
+        let error = create_replacement(&root.join("missing/save"), None, &sequence)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(sequence.load(Ordering::Relaxed), 1);
+
+        for n in 0..32 {
+            std::fs::write(root.join(format!("save.{n}.tmp")), "").unwrap();
+        }
+        let sequence = AtomicU64::new(0);
+        let error = create_replacement(&root.join("save"), None, &sequence)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(sequence.load(Ordering::Relaxed), 32);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacement_for_an_existing_file_starts_with_no_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::test_support::TempLib::new("replacement-private-file");
+        let permissions = std::fs::Permissions::from_mode(0o400);
+        let (_, file) =
+            create_replacement(&root.join("save"), Some(&permissions), &AtomicU64::new(0))
+                .await
+                .unwrap();
+        assert_eq!(
+            file.metadata().await.unwrap().permissions().mode() & 0o777,
+            0
+        );
     }
 
     #[tokio::test]

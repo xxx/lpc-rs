@@ -142,7 +142,7 @@ pub(crate) async fn on_disk_bounded(server: &Path, limit: usize) -> std::io::Res
     let mut bytes = Vec::new();
     tokio::fs::File::open(server)
         .await?
-        .take((limit + 1) as u64)
+        .take(limit.saturating_add(1) as u64)
         .read_to_end(&mut bytes)
         .await?;
     check_limit(Some(limit), bytes.len())?;
@@ -229,6 +229,62 @@ mod tests {
         },
         test_support::{PERMISSIVE_MASTER, TempLib, temp_lib_config},
     };
+
+    #[tokio::test]
+    async fn bounded_disk_reads_accept_the_exact_limit_and_preserve_lookup_errors() {
+        let root = TempLib::new("bounded-file-exact-limit");
+        let file = root.join("file");
+        std::fs::write(&file, b"four").unwrap();
+        assert_eq!(
+            on_disk_bounded(&file, 4).await.unwrap(),
+            Seen::File(b"four".to_vec())
+        );
+        assert!(on_disk_bounded(&file, 3).await.is_err());
+        assert_eq!(
+            on_disk_bounded(&file.join("child"), 4)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotADirectory,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_disk_reads_refuse_a_symlink_even_when_its_target_fits() {
+        let root = TempLib::new("bounded-file-symlink");
+        std::fs::write(root.join("file"), b"four").unwrap();
+        std::os::unix::fs::symlink("file", root.join("alias")).unwrap();
+        assert!(on_disk_bounded(&root.join("alias"), 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_file_views_check_pending_payload_size_before_replay() {
+        let root = TempLib::new("bounded-file-pending-budget");
+        let path = LibRoot::new(&*root).resolve("/file", "/").unwrap();
+        std::fs::write(path.server(), b"data").unwrap();
+
+        let txn = TxnHandle::empty();
+        txn.with(|txn| {
+            txn.record_effect(Effect::WriteFile {
+                path: path.clone(),
+                contents: "larger".into(),
+            })
+        });
+        assert!(read_through_bounded(&txn, path.server(), 4).await.is_err());
+
+        let txn = TxnHandle::empty();
+        txn.with(|txn| {
+            for contents in [b"abc".to_vec(), b"xyz".to_vec()] {
+                txn.record_effect(Effect::WriteBytes {
+                    path: path.clone(),
+                    start: 0,
+                    contents,
+                });
+            }
+        });
+        assert!(read_through_bounded(&txn, path.server(), 4).await.is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
