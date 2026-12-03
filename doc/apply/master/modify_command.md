@@ -7,7 +7,9 @@ typed at a connection or run through `command()`. A string result replaces
 the line; any other result consumes it, so nothing is dispatched and
 `command()` returns 1. Without this apply the line is dispatched as given.
 The living's own `process_input` then sees the modified line. In
-`modify_command`, `previous_object()` is the living.
+`modify_command`, `previous_object()` is the living. An interactive
+[`ed()`](../../efun/ed.md) session consumes its own input before this apply and
+`process_input`. Commands issued through `command()` still use both applies.
 
 ### Examples
 

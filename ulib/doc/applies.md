@@ -44,7 +44,7 @@ ones are in [examples/master.c](../examples/master.c).
 | `epilog(int load_empty)` | Return paths for startup preloading. `load_empty` is currently always `0`; missing or `0` means no preloads. | Live: return the lounge path. |
 | `preload(string file)` | Load each requested file yourself; the driver calls this once per `epilog()` entry. A missing hook does not load it. | Live: `load_object(file)`. |
 | `compile_object(string path, string func, object caller, string program)` | For a missing source file, return an existing blueprint's path to create a virtual object. `path` has a leading slash and no `.c`. Returning `0` or omitting the hook falls back to the ordinary load, which may fail. | Optional: decline with `0`. |
-| `modify_command(string line, object player)` | Return the command string to dispatch; **any non-string, including `0`, consumes it**. Omission passes the original through. Runs before the player's `process_input()`. | Optional: return `line`. |
+| `modify_command(string line, object player)` | Return the command string to dispatch; **any non-string, including `0`, consumes it**. Omission passes the original through. Runs before the player's `process_input()`. Native `ed()` input bypasses both. | Optional: return `line`. |
 | `command_not_found(object player, string line)` | Return a message for an unhandled command, or `0` for silence. A handler's `notify_fail()` message takes precedence. Omission gives the driver's `What?` message or its hint for an unimplemented living. | Live: suggest `help`. |
 | `error_handler(mapping error)` | Handle a runtime error in a fresh transaction. Keys: `error`, `location`, `object`, `diagnostic`; optional `frames` and `frames_omitted` provide bounded root-to-leaf source and rendered argument/local snapshots, rebuilt on handler retries. Missing frame keys mean no snapshot; caught errors expose none. The driver always logs the diagnostic; `this_interactive()` identifies the affected connection for commands and input callbacks. Without this hook the driver also sends its diagnostic to that player. | Live: send a short notice. |
 | `warning_handler(mapping warning)` | Handle a compiler warning in the compiling transaction. Keys: `message`, `location`, `file`, `diagnostic`. Omission logs it; implementing this hook makes logging your responsibility. | Live: write the diagnostic to the debug log. |
@@ -65,7 +65,7 @@ from the caller object's name through inheritance or virtual objects.
 | `valid_inherit(string path, string from)` | Explicit source inheritance, with canonical filenames. Configured auto-inheritance is exempt. | `/std/` only. |
 | `valid_override(string source, string name, string main_file)` | Explicit `efun::` calls during LPC-triggered compilation. Source and main paths retain extensions; macros name their invocation site. Boot compilation is exempt. Omitting the hook allows calls; existing compiled code is not revoked. | Deny; ordinary efun calls remain available. |
 | `valid_read(string path, string func, object caller, string program)` | File reads and compilation includes. An include uses `func == "include"`, `caller == 0`, and the including source as `program`. | Only includes under `/include/`. |
-| `valid_write(string path, string func, object caller, string program)` | File mutation and named source for `compile_string()` or `syntax_tree()`. | Deny. |
+| `valid_write(string path, string func, object caller, string program)` | File mutation and named source for `compile_string()` or `syntax_tree()`. An interactive editor save runs this hook during the later input task with `func == "ed"`, the original opener and program, and the editing player as `this_player()` and `previous_object()`. | Deny. |
 | `valid_destruct(object caller, object target, string program)` | Object destruction, including self-destruction. | Only `caller == target`. |
 | `valid_exec(string program, object new_body, object old_body)` | Moving a connection between bodies with `exec()`. `program` has a leading slash and `.c`; the driver's initial attachment after `connect()` does not need this grant. | Deny. |
 | `valid_snoop(object caller, object observer, object target, string operation, string program)` | Start, stop or inspect a snoop relationship. Operation selects the endpoint meanings; runs in the requesting transaction with its player context. Missing policy denies even self-inspection. | Deny. |
@@ -295,7 +295,7 @@ on non-living objects that receive messages.
 | Apply and arguments | Result and behaviour | Example |
 |---|---|---|
 | `catch_tell(string message)` | Receives text sent to the object. Without it, delivery falls back to a connection or the debug log. Its return is ignored. | Live: use `write_socket()` to avoid recursion. |
-| `process_input(string line)` | A string replaces the line; `0` continues with the original; other non-string values consume it. Missing also continues. | Live: expand `'text` to `say text`. |
+| `process_input(string line)` | A string replaces the line; `0` continues with the original; other non-string values consume it. Missing also continues. Native `ed()` input bypasses this hook. | Live: expand `'text` to `say text`. |
 
 ## Special applies
 
@@ -306,7 +306,7 @@ These belong on a connection's body. Live examples are in
 | Apply and arguments | Result and behaviour | Example |
 |---|---|---|
 | `logon(string remote_ip_addr, int remote_port)` | Called after attaching a body; return nonzero to keep the connection, `0` to disconnect. Required for successful login. Output and input registrations are delivered in call order after commit; typed replies wait until this delivery finishes. Enabling commands is the mudlib's responsibility. | Live: prompt for a name with `input_to()`. |
-| `write_prompt()` | Return prompt text, optionally writing output too. Skipped while `input_to()` or `get_char()` waits. Without the hook there is no automatic prompt or prompt marker. | Live: `alice> ` after naming. |
+| `write_prompt()` | Return prompt text, optionally writing output too. Skipped while `input_to()` or `get_char()` waits or while `ed()` supplies its own prompt. Without the hook there is no automatic prompt or prompt marker. | Live: `alice> ` after naming. |
 | `net_dead()` | Unexpected disconnect, with the connection already unbound and `interactive()` false. Not called for `quit`/destruction, `exec`, failed `logon` or orderly shutdown. Missing leaves cleanup to the mudlib. | Live: announce departure and destruct the body. |
 | `gmcp(string package, string payload)` | Negotiated GMCP from the client; `payload` is raw JSON text and may arrive before login finishes. Its return is ignored. | Optional: empty hook with a validation reminder. |
 | `window_size(int cols, int rows)` | Client NAWS dimensions, including known dimensions on attachment. `query_connection()` already holds them. Its return is ignored. | Optional: empty hook for future layout changes. |

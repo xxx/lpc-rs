@@ -209,14 +209,40 @@ async fn authorize_at<const N: usize>(
         .paths()
         .resolve(arg, cwd)
         .map_err(|_| context.runtime_error(format!("{efun}: `{arg}` is not a valid path")))?;
-    let args = [
-        LpcRef::from(path.name().as_str()),
-        LpcRef::from(efun),
-        LpcRef::from(Arc::downgrade(context.process())),
+    let allowed = authorize_resolved(
+        context.task_context(),
+        Some(context.chain()),
+        &path,
+        efun,
+        apply,
+        Arc::downgrade(context.process()).into(),
         context.calling_program(),
-    ];
-    let allowed = valid_apply(context.task_context(), Some(context.chain()), apply, &args).await?;
+    )
+    .await?;
     Ok(allowed.then_some(FileAccess { path, efun }))
+}
+
+pub(crate) async fn authorize_resolved(
+    ctx: &crate::interpreter::task_context::TaskContext,
+    callers: crate::interpreter::task_context::Callers,
+    path: &ResolvedPath,
+    efun: &str,
+    apply: &str,
+    caller: LpcRef,
+    program: LpcRef,
+) -> Result<bool> {
+    valid_apply(
+        ctx,
+        callers,
+        apply,
+        &[
+            LpcRef::from(path.name().as_str()),
+            LpcRef::from(efun),
+            caller,
+            program,
+        ],
+    )
+    .await
 }
 
 /// Whether `server`'s parent is a directory in this task's file view.

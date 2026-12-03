@@ -30,6 +30,7 @@ pub(crate) mod destruct;
 pub(crate) mod disable_commands;
 pub(crate) mod disassemble;
 pub(crate) mod dump;
+mod editor;
 pub(crate) mod enable_commands;
 pub(crate) mod environment;
 pub(crate) mod evaluate;
@@ -725,6 +726,26 @@ efuns! {
         returns: LpcType::String(true),
         arity: 1,
         args: [LpcType::String(false)],
+    },
+    ed [async in editor] => {
+        returns: LpcType::Void,
+        arity: (1, 1),
+        args: [LpcType::String(false)],
+    },
+    ed_start [async in editor] => {
+        returns: LpcType::String(false),
+        arity: (2, 2),
+        args: [LpcType::String(false), LpcType::Int(false)],
+    },
+    ed_cmd [async in editor] => {
+        returns: LpcType::String(false),
+        arity: 1,
+        args: [LpcType::String(false)],
+    },
+    query_ed_mode [in editor] => {
+        returns: LpcType::Int(false),
+        arity: 0,
+        args: [],
     },
     read_file [async] => {
         returns: LpcType::String(false),
@@ -1642,6 +1663,10 @@ mod tests {
                 "send_gmcp",
                 "send_mxp",
                 "get_dir",
+                "ed",
+                "ed_start",
+                "ed_cmd",
+                "query_ed_mode",
                 "read_file",
                 "rm",
                 "write_file",

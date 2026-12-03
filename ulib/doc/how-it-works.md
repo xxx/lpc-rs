@@ -39,7 +39,9 @@ The player registers `help`, `who` and `quit` on itself, so they travel with it.
 
 `process_input()` expands the apostrophe shortcut. An `add_action()` handler
 receives the text after the command verb, or `0` when there is no argument.
-Returning `1` marks the command handled. After dispatch, `write_prompt()`
+Returning `1` marks the command handled. Native `ed()` takes its own input
+before either command apply and supplies its own prompt. After ordinary
+dispatch, `write_prompt()`
 provides the next prompt. While `input_to()` or `get_char()` is waiting, the
 driver skips that hook; `logon()` and the name callback write their own `Name:` prompt.
 

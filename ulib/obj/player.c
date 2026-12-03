@@ -91,6 +91,7 @@ private void receive_name(string input) {
  * supplies no text, and omitting the hook supplies neither text nor marker.
  * While input_to() or get_char() is pending, this hook is skipped and only
  * the negotiated marker is sent; name selection writes its own "Name: " prompt.
+ * Native ed() supplies the prompt while its session is active.
  */
 string write_prompt() {
     return name ? name + "> " : nil;
@@ -112,7 +113,8 @@ void catch_tell(string message) {
  * line is the command after any master modify_command() rewrite.
  * Return a replacement string for apostrophe-prefixed speech, 0 to dispatch
  * the original, or another non-string value to consume a line entirely.
- * Omission passes input through; input_to() and get_char() callbacks bypass this path.
+ * Omission passes input through; input_to(), get_char(), and native ed()
+ * input bypass this path.
  * Unlike this hook, the master's modify_command() consumes input on 0.
  */
 mixed process_input(string line) {

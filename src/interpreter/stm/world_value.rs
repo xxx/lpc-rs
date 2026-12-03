@@ -40,6 +40,8 @@ pub(crate) enum WorldValue {
     /// A snoop relationship, shared by its two endpoint cells.
     Snoop(Arc<crate::interpreter::snooping::Registration>),
     Socket(Arc<crate::interpreter::sockets::Value>),
+    Editor(Arc<crate::interpreter::editor::Editor>),
+    EditorSaves(Arc<std::collections::HashSet<std::path::PathBuf>>),
 }
 
 impl WorldValue {
@@ -60,7 +62,9 @@ impl WorldValue {
             | Self::Connection(_)
             | Self::Snoop(_)
             | Self::Socket(_)
-            | Self::Rules(_) => {
+            | Self::Rules(_)
+            | Self::Editor(_)
+            | Self::EditorSaves(_) => {
                 unreachable!("a payload or identity var read through a slot access")
             }
         }

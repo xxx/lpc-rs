@@ -309,6 +309,10 @@ impl Telnet {
             }
             Some(ConnectionOp::StopSnoop(id)) => connection.stop_snoop(id),
             Some(ConnectionOp::SendMessage(msg)) => outbox.send(session, Op::Text(&msg)),
+            Some(ConnectionOp::EditorOpen(banner)) => {
+                outbox.send(session, Op::Text(&banner));
+                connection.request_prompt();
+            }
             Some(ConnectionOp::InputTo(input_to)) => {
                 connection.set_input_to(Some(input_to));
                 Self::sync_input_mode(session, connection);
@@ -330,6 +334,7 @@ impl Telnet {
                 }
             }
             Some(ConnectionOp::PromptCycle) => {
+                connection.prompt_dequeued();
                 Self::sync_input_mode(session, connection);
                 // A prompt for a client that is not reading would be dropped.
                 if !*shutting_down && !outbox.is_overflowed() {
@@ -426,7 +431,7 @@ impl Telnet {
     async fn handle_event(
         event: Event,
         session: &mut Session,
-        connection: &Connection,
+        connection: &Arc<Connection>,
         template: &TaskTemplate,
         shutting_down: bool,
         mud_stats: &mut Option<IndexMap<String, Vec<String>>>,
@@ -444,7 +449,7 @@ impl Telnet {
                 }
                 if let Some(input_to) = pending {
                     Self::resolve_input_to(&input_to, &line, session, connection, template).await;
-                    Self::request_prompt(connection);
+                    connection.request_prompt();
                     return;
                 }
                 let Some(proc) = connection.body() else {
@@ -453,10 +458,12 @@ impl Telnet {
                 };
                 let template = template.clone();
                 template.set_this_player(Some(proc.clone()));
-                if let Err(e) = run_command_line(&template, proc, line).await {
+                if let Err(e) =
+                    run_command_line(&template, proc, line, Some(connection.clone())).await
+                {
                     report_runtime_error(&e, connection.body(), template.clone()).await;
                 }
-                Self::request_prompt(connection);
+                connection.request_prompt();
             }
             Event::LineTruncated => warn!(
                 "Input from {} exceeded {} bytes; the rest was dropped",
@@ -634,11 +641,6 @@ impl Telnet {
         Self::apply_on_body(WINDOW_SIZE, &args, connection, template).await;
     }
 
-    /// Queue the prompt cycle behind everything the command just sent.
-    fn request_prompt(connection: &Connection) {
-        let _ = connection.send(ConnectionOp::PromptCycle);
-    }
-
     /// The mark alone behind a pending input callback; else the body's
     /// `write_prompt`, whose text is queued so its own output goes first;
     /// a body without the apply gets nothing.
@@ -650,6 +652,12 @@ impl Telnet {
         let Some(body) = connection.body() else {
             return;
         };
+        if let Some(prompt) =
+            crate::interpreter::editor::committed_prompt(&template.global_state, &body).await
+        {
+            let _ = connection.send(ConnectionOp::Prompt(prompt.to_owned()));
+            return;
+        }
         let Some(answer) = Self::apply_on(body, WRITE_PROMPT, &[], template).await else {
             return;
         };
@@ -987,6 +995,7 @@ mod tests {
                 }
                 assert!(message.contains("0 conflict(s)"), "{message}");
                 assert_eq!(connected.rx.try_recv(), Ok(ConnectionOp::PromptCycle));
+                connected.connection.prompt_dequeued();
                 assert!(
                     connected.rx.try_recv().is_err(),
                     "report the error exactly once"
@@ -2484,6 +2493,36 @@ mod tests {
                 w.vm.global_state.committed_global(&proc, 0u16),
                 LpcRef::from(0)
             );
+        }
+
+        #[tokio::test]
+        async fn an_editor_opened_by_gmcp_or_a_command_emits_one_prompt_after_its_banner() {
+            let mut w = wire().await;
+            let proc = bind(
+                &w,
+                r#"
+                void gmcp(string p, string j) { ed(); }
+                int process_input(string line) { ed(); return 1; }
+                string write_prompt() { return "> "; }
+            "#,
+            )
+            .await;
+            w.vm.global_state.attach(w.connection.clone(), proc).await;
+
+            w.client.write_all(&[IAC, DO, GMCP]).await.unwrap();
+            w.client.write_all(&gmcp_frame("Core.Ping")).await.unwrap();
+            let mut opened = b"[No file]\r\n:".to_vec();
+            opened.extend([IAC, GA]);
+            let mut normal = b"> ".to_vec();
+            normal.extend([IAC, GA]);
+            assert_eq!(read_n(&mut w.client, opened.len()).await, opened);
+            w.client.write_all(b"q\r\n").await.unwrap();
+            assert_eq!(read_n(&mut w.client, normal.len()).await, normal);
+
+            w.client.write_all(b"edit\r\n").await.unwrap();
+            assert_eq!(read_n(&mut w.client, opened.len()).await, opened);
+            w.client.write_all(b"q\r\n").await.unwrap();
+            assert_eq!(read_n(&mut w.client, normal.len()).await, normal);
         }
 
         #[tokio::test]

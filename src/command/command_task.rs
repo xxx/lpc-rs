@@ -16,12 +16,14 @@ use crate::{
         task::task_template::TaskTemplate,
         task_context::TaskContext,
     },
+    telnet::connection::Connection,
 };
 
 /// One command line from a connection, run as its own transaction.
 pub(crate) struct CommandTask {
     template: TaskTemplate,
     actor: Arc<Process>,
+    connection: Option<Arc<Connection>>,
     line: String,
     /// The context of the attempt in flight; what the commit phase reads.
     context: Option<TaskContext>,
@@ -30,10 +32,16 @@ pub(crate) struct CommandTask {
 
 impl CommandTask {
     /// Build a task for `line`, run by `actor`, from `template`.
-    pub(crate) fn new(template: TaskTemplate, actor: Arc<Process>, line: String) -> Self {
+    pub(crate) fn new(
+        template: TaskTemplate,
+        actor: Arc<Process>,
+        line: String,
+        connection: Option<Arc<Connection>>,
+    ) -> Self {
         Self {
             template,
             actor,
+            connection,
             line,
             context: None,
             outcome: Outcome::Unhandled,
@@ -94,7 +102,14 @@ impl AttemptBody for CommandTask {
         template.set_this_player(Some(self.actor.clone()));
         let ctx = template.into_task_context(self.actor.clone());
         let ctx = self.context.insert(ctx);
-        match dispatch_from_connection(ctx, self.actor.clone(), &self.line).await {
+        match dispatch_from_connection(
+            ctx,
+            self.actor.clone(),
+            self.connection.as_ref(),
+            &self.line,
+        )
+        .await
+        {
             Ok(outcome) => {
                 self.outcome = outcome;
                 Ok(Some(live))
@@ -136,8 +151,9 @@ pub(crate) async fn run_command_line(
     template: &TaskTemplate,
     actor: Arc<Process>,
     line: String,
+    connection: Option<Arc<Connection>>,
 ) -> Result<Outcome> {
-    let mut task = CommandTask::new(template.clone(), actor, line);
+    let mut task = CommandTask::new(template.clone(), actor, line, connection);
     let global_state = template.global_state.clone();
     let (result, _stats) = global_state.attempt_runner.run(&mut task).await;
     result.map(|()| task.outcome)
@@ -173,7 +189,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let outcome = run_command_line(&template, player.clone(), "look at me".into())
+        let outcome = run_command_line(&template, player.clone(), "look at me".into(), None)
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Handled);
@@ -193,7 +209,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let outcome = run_command_line(&template, player.clone(), "dance".into())
+        let outcome = run_command_line(&template, player.clone(), "dance".into(), None)
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Unhandled);
@@ -218,7 +234,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let outcome = run_command_line(&template, player.clone(), "dance".into())
+        let outcome = run_command_line(&template, player.clone(), "dance".into(), None)
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Unhandled);
@@ -242,7 +258,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let outcome = run_command_line(&template, player.clone(), "dance".into())
+        let outcome = run_command_line(&template, player.clone(), "dance".into(), None)
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Handled);
@@ -271,7 +287,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        run_command_line(&template, player.clone(), "boom".into())
+        run_command_line(&template, player.clone(), "boom".into(), None)
             .await
             .expect_err("the handler divides by zero");
         assert_eq!(
@@ -301,7 +317,7 @@ mod tests {
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
         for expected in [43, 44] {
-            let outcome = run_command_line(&template, player.clone(), "look".into())
+            let outcome = run_command_line(&template, player.clone(), "look".into(), None)
                 .await
                 .unwrap();
             assert_eq!(outcome, Outcome::Handled);
@@ -343,11 +359,11 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let error = run_command_line(&template, player.clone(), "boom".into())
+        let error = run_command_line(&template, player.clone(), "boom".into(), None)
             .await
             .expect_err("the handler throws after incrementing its capture");
         assert!(error.to_string().contains("boom"), "{error}");
-        let outcome = run_command_line(&template, player.clone(), "read".into())
+        let outcome = run_command_line(&template, player.clone(), "read".into(), None)
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Handled);
@@ -472,6 +488,7 @@ mod tests {
             template.clone(),
             player.clone(),
             "north".into(),
+            None,
         ));
         let capture = crate::test_support::log_capture::LogCapture::default();
         let (result, stats) = tokio::time::timeout(
@@ -523,7 +540,7 @@ mod tests {
             0
         );
         assert_eq!(
-            run_command_line(&template, player.clone(), "look".into())
+            run_command_line(&template, player.clone(), "look".into(), None)
                 .await
                 .unwrap(),
             Outcome::Handled
@@ -555,7 +572,7 @@ mod tests {
             .context
             .process;
         let template = TaskTemplate::from(vm.global_state.clone());
-        let mut task = CommandTask::new(template.clone(), actor, "look here".to_owned());
+        let mut task = CommandTask::new(template.clone(), actor, "look here".to_owned(), None);
         let tx = &vm.global_state.committer_tx;
         let live = task.begin_attempt(tx).await.unwrap().unwrap();
         apply_function_by_name("register", &[], verbs, template, None)

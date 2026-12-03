@@ -18,7 +18,7 @@ use crate::{
         },
         vm::Vm,
     },
-    telnet::{connection::Connection, ops::ConnectionOp},
+    telnet::connection::Connection,
 };
 
 impl Vm {
@@ -143,13 +143,14 @@ impl Vm {
                 connection.set_logged_in();
             }
             // Wake the connection after all login effects are ready for buffered input.
-            let _ = connection.send(ConnectionOp::PromptCycle);
+            connection.request_prompt();
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::telnet::ops::ConnectionOp;
     use std::{net::ToSocketAddrs, time::Duration};
 
     use indoc::indoc;

@@ -6,6 +6,7 @@ pub mod call_outs;
 pub mod call_stack;
 pub(crate) mod compile_gate;
 pub(crate) mod continuation;
+pub(crate) mod editor;
 pub mod efun;
 pub mod error_frames;
 pub(crate) mod file_view;

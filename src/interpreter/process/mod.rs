@@ -91,6 +91,8 @@ pub struct Process {
     /// module.
     pub connection: SVar<Connection>,
 
+    pub(crate) editor: SVar<crate::interpreter::editor::Editor>,
+
     /// Allocated only when this object participates in snooping.
     pub(crate) snoop: OnceLock<Box<crate::interpreter::snooping::Slots>>,
 
@@ -139,6 +141,7 @@ impl Default for Process {
             cleanup: None,
             name: ObjectName::File,
             connection: SVar::new(),
+            editor: SVar::new(),
             snoop: OnceLock::new(),
             socket_index: OnceLock::new(),
             initialized: SVar::new(),
@@ -189,6 +192,7 @@ impl Process {
             created: chrono::Utc::now().timestamp(),
             name,
             connection: SVar::new(),
+            editor: SVar::new(),
             snoop: OnceLock::new(),
             socket_index: OnceLock::new(),
             initialized: SVar::new(),
@@ -520,6 +524,7 @@ impl Process {
             (self.position.inventory.id, "inventory"),
             (self.position.livings.id, "livings"),
             (self.connection.id, "connection"),
+            (self.editor.id, "editor"),
             (self.shadow.shadows.id, "shadows"),
             (self.shadow.shadowing.id, "shadowing"),
         ] {
@@ -569,6 +574,7 @@ impl Process {
                 self.position.inventory.id,
                 self.position.livings.id,
                 self.connection.id,
+                self.editor.id,
                 self.shadow.shadows.id,
                 self.shadow.shadowing.id,
                 self.image_cell.id,

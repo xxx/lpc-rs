@@ -6,6 +6,9 @@ pub enum ConnectionOp {
     /// Send a message to the user
     SendMessage(String),
 
+    /// An editor opened and needs its first prompt after this banner.
+    EditorOpen(String),
+
     /// Activate a committed snoop registration on this connection.
     StartSnoop(std::sync::Arc<crate::interpreter::snooping::Registration>),
 

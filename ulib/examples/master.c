@@ -34,6 +34,7 @@ mixed compile_object(string path, string func, object caller, string program) {
  * Return the original string to continue unchanged, or a replacement string
  * for a global alias; a non-string result consumes the line entirely.
  * Missing this hook also passes the original line through.
+ * Native ed() input goes straight to the editor.
  * Returning 0 here would swallow commands, unlike process_input()'s 0.
  */
 string modify_command(string line, object player) {

@@ -77,6 +77,7 @@ pub(crate) struct Changeset {
     pub(crate) origin: Option<Arc<CommitOrigin>>,
     pub(crate) system_publications: Vec<SystemPublication>,
     pub(crate) object_changes: ThinVec<super::snapshot::ObjectChange>,
+    pub(crate) editor_publications: ThinVec<Arc<crate::interpreter::editor::Publication>>,
     pub(crate) socket_publications: ThinVec<crate::interpreter::sockets::Publication>,
 }
 
@@ -123,6 +124,7 @@ impl Changeset {
             origin: None,
             system_publications: Vec::new(),
             object_changes: ThinVec::new(),
+            editor_publications: ThinVec::new(),
             socket_publications: ThinVec::new(),
         }
     }

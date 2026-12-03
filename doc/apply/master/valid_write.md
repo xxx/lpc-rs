@@ -15,9 +15,16 @@ the efun from LPC. Who may inherit a privileged program is `valid_inherit`'s
 decision.
 
 The change is refused when the master does not define `valid_write`, so a
-master that never defines it has a read-only lib. The apply runs inside the
-caller's task; an error thrown here is the caller's error. The change itself
-lands when the caller's task commits.
+master that never defines it has a read-only lib. For file efuns the apply
+runs inside the task requesting the write, and an error thrown here is
+propagated to that task. File changes are delivered after commit.
+
+For an interactive [`ed()`](../../efun/ed.md) save, the apply runs in the
+later task handling the player's editor input. The `func` argument is
+`"ed"`, and `caller` and `program` identify the LPC code that opened the
+editor. `this_player()` is the connected player editing the file and
+`previous_object()` is that player. [`ed_cmd()`](../../efun/ed_cmd.md) saves
+use `"ed_cmd"` and the ordinary caller context of that call.
 
 `compile_string` and `syntax_tree` also ask this apply to authorize supplied
 source under a source identity, even though neither writes a source file. They

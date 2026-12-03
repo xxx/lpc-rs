@@ -92,6 +92,8 @@ pub struct Connection {
     /// The callback for the next line or character.
     input_to: ArcSwapOption<InputTo>,
 
+    prompt_pending: AtomicBool,
+
     snoop: ArcSwapOption<crate::interpreter::snooping::Registration>,
     has_snoop: AtomicBool,
 
@@ -148,6 +150,7 @@ impl Connection {
             process: ArcSwapOption::from(None),
             tx: connection_tx,
             input_to: ArcSwapOption::from(None),
+            prompt_pending: AtomicBool::new(false),
             snoop: ArcSwapOption::from(None),
             has_snoop: AtomicBool::new(false),
             snapshot: ArcSwap::default(),
@@ -184,6 +187,18 @@ impl Connection {
     /// Queue `op` for the connection task; `Err` once that task has exited.
     pub fn send(&self, op: ConnectionOp) -> Result<(), SendError<ConnectionOp>> {
         self.tx.send(op)
+    }
+
+    pub(crate) fn request_prompt(&self) {
+        if !self.prompt_pending.swap(true, Ordering::AcqRel)
+            && self.send(ConnectionOp::PromptCycle).is_err()
+        {
+            self.prompt_dequeued();
+        }
+    }
+
+    pub(crate) fn prompt_dequeued(&self) {
+        self.prompt_pending.store(false, Ordering::Release);
     }
 
     /// A sender for effects recorded against this connection.
