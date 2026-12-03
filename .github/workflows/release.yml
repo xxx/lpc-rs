@@ -110,7 +110,7 @@ jobs:
           RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
         run: |
           if [[ -z "$GH_TOKEN" || ! "$RULESET_ID" =~ ^[0-9]+$ ]]; then
-            echo '::error::Configure RELEASE_SETTINGS_TOKEN and RELEASE_TAG_RULESET_ID before pushing a release tag'
+            echo '::error::Configure RELEASE_SETTINGS_TOKEN and RELEASE_TAG_RULESET_ID as described in doc/releasing.md'
             exit 1
           fi
 
