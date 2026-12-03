@@ -36,9 +36,16 @@ before: run a small program, then build objects and commands in a live game.
 
 ## Build and install
 
+Prebuilt binaries require Linux x86-64 and glibc 2.39 or newer. On older systems,
+use the source build below. Download the archive from
+[GitHub Releases](https://github.com/xxx/lpc-rs/releases) alongside `SHA256SUMS`.
+Run `sha256sum -c SHA256SUMS` before extracting the archive, then put the
+executables you need on your `PATH`. Get `ulib/` from the same release's source
+archive or from a checkout of its tag.
+
 You need a current stable Rust toolchain and your platform's native build tools
-(a C compiler, linker and `make`). CI builds and tests on Linux. The commands
-below use a POSIX shell.
+(a C compiler, linker and `make`) to build from source. CI builds and tests on
+Linux. The commands below use a POSIX shell.
 
 Clone the repository:
 

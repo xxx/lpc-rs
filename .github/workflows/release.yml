@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TARGET: x86_64-unknown-linux-gnu
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Test and package Linux binaries
+    if: github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Validate release tag
+        run: |
+          version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $version_pattern ]]; then
+            echo '::error::Expected a version tag such as v0.1.0 or v0.1.0-rc.1'
+            exit 1
+          fi
+
+      - name: Checkout tagged commit
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+
+      - name: Run tests
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
+      - name: Run doctests
+        run: cargo test --workspace --locked --doc
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package release assets
+        run: |
+          bundle="lpc-rs-${GITHUB_REF_NAME}-${RELEASE_TARGET}"
+          mkdir -p "dist/$bundle"
+          for binary in lpc-rs-driver lpc-rs-lpcc lpc-rs-lsp lpc-rs-cert; do
+            "target/release/$binary" --version
+            install -m 755 "target/release/$binary" "dist/$bundle/"
+          done
+          install -m 644 LICENSE "dist/$bundle/"
+          cd dist
+          tar -czf "$bundle.tar.gz" "$bundle"
+          sha256sum "$bundle.tar.gz" > SHA256SUMS
+
+      - name: Upload release assets
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.run_attempt }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish immutable release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+
+      - name: Verify repository release settings
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_SETTINGS_TOKEN }}
+          RULESET_ID: ${{ vars.RELEASE_TAG_RULESET_ID }}
+        run: |
+          if [[ -z "$GH_TOKEN" || ! "$RULESET_ID" =~ ^[0-9]+$ ]]; then
+            echo '::error::Configure RELEASE_SETTINGS_TOKEN and RELEASE_TAG_RULESET_ID as described in doc/releasing.md'
+            exit 1
+          fi
+
+          if ! gh api "repos/$GITHUB_REPOSITORY/immutable-releases" | jq -e '.enabled == true' >/dev/null; then
+            echo '::error::Could not confirm that immutable releases are enabled for this repository'
+            exit 1
+          fi
+
+          if ! gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID" | jq -e '
+            .target == "tag"
+            and .enforcement == "active"
+            and (.conditions.ref_name.include | index("refs/tags/v[0-9]*") != null)
+            and .conditions.ref_name.exclude == []
+            and (.bypass_actors // []) == []
+            and ([.rules[].type] | index("update") != null and index("deletion") != null)
+          ' >/dev/null; then
+            echo '::error::The release tag ruleset must be active and restrict updates and deletions of v[0-9]* tags'
+            exit 1
+          fi
+
+      - name: Publish assets and verify immutability
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          archive="lpc-rs-${tag}-${RELEASE_TARGET}.tar.gz"
+          sha256sum --check --strict SHA256SUMS
+
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha)
+          if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
+            echo '::error::The release tag points to a different commit than the build'
+            exit 1
+          fi
+
+          release_flags=()
+          if [[ "$tag" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+
+          # With assets, gh creates a draft and publishes it after every upload succeeds.
+          gh release create "$tag" "$archive" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$tag" --generate-notes "${release_flags[@]}"
+
+          immutable=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .immutable)
+          if [[ "$immutable" != true ]]; then
+            echo '::error::GitHub did not report the published release as immutable'
+            exit 1
+          fi
