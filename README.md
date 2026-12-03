@@ -36,9 +36,17 @@ before: run a small program, then build objects and commands in a live game.
 
 ## Build and install
 
+The [GitHub release workflow](.github/workflows/release.yml) publishes a binary
+archive for Linux x86-64 with glibc 2.39 or newer (Ubuntu 24.04 or equivalent).
+On older systems, use the source build below. Download the archive from
+[Releases](https://github.com/xxx/lpc-rs/releases) alongside `SHA256SUMS`.
+Run `sha256sum -c SHA256SUMS` before extracting the archive, then put the
+executables you need on your `PATH`. Get `ulib/` from the same release's source
+archive or from a checkout of its tag.
+
 You need a current stable Rust toolchain and your platform's native build tools
-(a C compiler, linker and `make`). CI builds and tests on Linux. The commands
-below use a POSIX shell.
+(a C compiler, linker and `make`) to build from source. CI builds and tests on
+Linux. The commands below use a POSIX shell.
 
 Clone the repository:
 
@@ -251,6 +259,34 @@ options; stable rustfmt's warnings about those options are expected.
 Tests live alongside the Rust code and in [tests](tests); performance workloads
 live in [benches](benches) and [examples](examples). See [AGENTS.md](AGENTS.md)
 for repository conventions and profiling commands.
+
+### Publish a release
+
+Before pushing the first release tag, configure the repository on GitHub.
+
+- Enable immutable releases in the repository settings. [GitHub's setup guide](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+- Create an active tag ruleset that includes the pattern `v[0-9]*`. Enable
+  **Restrict updates** and **Restrict deletions**, and leave the bypass and
+  exclusion lists empty. Keep it active from the time you push a release tag.
+  Confirm the bypass list in GitHub's settings because read-only API responses
+  can omit it.
+  Set the Actions variable `RELEASE_TAG_RULESET_ID` to the ID shown in the
+  ruleset URL. [GitHub's ruleset guide](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+- Set the Actions secret `RELEASE_SETTINGS_TOKEN` to a fine-grained personal
+  access token scoped to this repository with **Administration: Read-only**.
+  The workflow uses it to read the settings before publishing.
+
+Once the workflow is on GitHub, tag the reviewed commit and push the tag.
+
+```sh
+git tag -a v0.1.0 -m 'Release v0.1.0'
+git push origin v0.1.0
+```
+
+The [release workflow](.github/workflows/release.yml) tests the tagged commit,
+builds the binaries, and attaches the archive and checksum to a draft before
+publishing. GitHub locks the tag and assets when it publishes the release.
+Tags such as `v0.1.0-rc.1` publish as prereleases.
 
 ### Mutation testing
 
