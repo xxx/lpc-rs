@@ -141,7 +141,7 @@ jobs:
           archive="lpc-rs-${tag}-${RELEASE_TARGET}.tar.gz"
           sha256sum --check --strict SHA256SUMS
 
-          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha)
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
           if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
             echo '::error::The release tag points to a different commit than the build'
             exit 1
