@@ -5,3 +5,4 @@
 .env
 Makefile.toml
 deny.toml
+vizzi.toml
