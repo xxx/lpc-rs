@@ -5,6 +5,11 @@ MUD client and connect using the certificate's hostname. The protocol inside TLS
 has the same login, commands, and Telnet extensions as the plaintext connection;
 this is direct TLS, without STARTTLS negotiation.
 
+The TLS listener prefers hybrid X25519 and ML-KEM-768 key exchange with
+compatible TLS 1.3 clients. It also accepts classical key exchange for clients
+without hybrid support, including TLS 1.2 clients. Existing certificates and
+private keys work with either key exchange.
+
 ## Obtain a certificate with the helper
 
 Install a current [Certbot](https://certbot.eff.org/instructions) and build the

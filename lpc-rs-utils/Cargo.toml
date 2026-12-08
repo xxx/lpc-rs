@@ -18,7 +18,7 @@ bytes = "1.12.1"
 derive_builder = "0.20.2"
 dotenvy = "0.15.7"
 readonly = "0.2.14"
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 x509-parser = "0.18.1"
 tokio = { version = "1.53.1", features = ["fs", "io-std", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
 tracing = "~0.1.44"

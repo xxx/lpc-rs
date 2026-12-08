@@ -112,7 +112,9 @@ An error raised inside an action is that action's error, unprefixed.
 ### Limits
 
 There is no separate grammar-text size limit. Regular-expression groups may
-nest at most 250 levels deep.
+nest at most 250 levels deep. Each token regular expression and the combined
+token automaton have a 2 MiB construction limit; exceeding it raises the
+regular-expression or token-rules error reported by the engine.
 
 Each call pulls at most 64 derivations before giving up, and spends at most
 2²⁰ steps (chart operations, derivation levels and checks that the rest of a

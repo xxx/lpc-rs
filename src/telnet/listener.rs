@@ -166,7 +166,10 @@ mod tests {
     use tokio_rustls::{
         TlsConnector,
         client::TlsStream,
-        rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+        rustls::{
+            ClientConfig, NamedGroup, ProtocolVersion, RootCertStore, SupportedProtocolVersion,
+            crypto::aws_lc_rs, pki_types::ServerName, version,
+        },
     };
 
     use super::*;
@@ -194,18 +197,19 @@ mod tests {
         }
     }
 
-    fn connector(certificates: &[&CertifiedKey<KeyPair>]) -> TlsConnector {
+    fn connector(
+        certificates: &[&CertifiedKey<KeyPair>],
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         for generated in certificates {
             roots.add(generated.cert.der().clone()).unwrap();
         }
-        let config = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         TlsConnector::from(Arc::new(config))
     }
 
@@ -245,7 +249,7 @@ mod tests {
         let original = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let replacement = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         bundle(&files, &original);
-        let connector = connector(&[&original, &replacement]);
+        let connector = connector(&[&original, &replacement], &[&version::TLS13]);
         let config = ConfigBuilder::default()
             .lib_dir("tests/fixtures/mudlib")
             .build()
@@ -270,6 +274,14 @@ mod tests {
         ]);
 
         let mut player = connect(&connector, address).await;
+        assert_eq!(
+            player
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
         let greeting = read_until(&mut player, b"What is your name? ").await;
         assert!(
             greeting.windows(3).any(|s| s == [255, 251, 201]),
@@ -350,7 +362,11 @@ mod tests {
         assert!(vm.global_state.registry.is_empty());
         let mut stalled = TcpStream::connect(address).await.unwrap();
         // A stalled peer must not block a successful handshake on another socket.
-        let _working = connect(&connector(&[&cert]), address).await;
+        let working = connect(&connector(&[&cert], &[&version::TLS12]), address).await;
+        assert_eq!(
+            working.get_ref().1.protocol_version(),
+            Some(ProtocolVersion::TLSv1_2)
+        );
         drop(tasks);
         let mut buf = [0; 100];
         let result = tokio::time::timeout(Duration::from_secs(3), stalled.read(&mut buf))

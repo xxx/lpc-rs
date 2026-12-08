@@ -148,13 +148,13 @@ impl Identity {
         let not_after = parsed.validity().not_after.timestamp();
         let key = PrivateKeyDer::from_pem_slice(private_key)
             .map_err(|e| lpc_error!("invalid TLS private key PEM: {e}"))?;
-        let server_config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| lpc_error!("TLS protocol configuration: {e}"))?
-                .with_no_client_auth()
-                .with_single_cert(chain.clone(), key)
-                .map_err(|e| lpc_error!("invalid TLS certificate/key pair: {e}"))?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| lpc_error!("TLS protocol configuration: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(chain.clone(), key)
+            .map_err(|e| lpc_error!("invalid TLS certificate/key pair: {e}"))?;
         let identity = Self {
             server_config: Arc::new(server_config),
             not_before,
