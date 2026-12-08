@@ -350,6 +350,7 @@ mod tests {
 
     #[test]
     fn oversized_regex_is_rejected() {
+        TokenSet::build(&rules(&[("supported", r"\w{10}", false)]), false).unwrap();
         let err = TokenSet::build(&rules(&[("large", r"\w{100}", false)]), false).unwrap_err();
         assert!(
             matches!(&err, GrammarError::BadRegex { class, .. } if class == "large"),
