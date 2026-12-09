@@ -6,10 +6,28 @@ use std::ops::Range;
 use regex_automata::{
     Anchored, Input, MatchKind,
     dfa::{Automaton, StartKind, dense},
+    nfa::thompson,
     util::syntax,
 };
 
 use super::model::{GrammarError, Pattern, TokenClass, TokenRule};
+
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+fn dfa_builder(syntax: syntax::Config) -> dense::Builder {
+    let mut builder = dense::Builder::new();
+    builder
+        .syntax(syntax)
+        .thompson(thompson::Config::new().nfa_size_limit(Some(REGEX_SIZE_LIMIT)))
+        .configure(
+            dense::Config::new()
+                .dfa_size_limit(Some(REGEX_SIZE_LIMIT))
+                .determinize_size_limit(Some(REGEX_SIZE_LIMIT))
+                .match_kind(MatchKind::All)
+                .start_kind(StartKind::Anchored),
+        );
+    builder
+}
 
 /// One token: its rule and its byte range in the input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,21 +74,12 @@ impl TokenSet {
             None
         } else {
             let texts: Vec<&str> = patterns.iter().map(|(_, p)| *p).collect();
-            match dense::Builder::new()
-                .syntax(syntax)
-                .configure(
-                    dense::Config::new()
-                        .match_kind(MatchKind::All)
-                        .start_kind(StartKind::Anchored),
-                )
-                .build_many(&texts)
-            {
+            match dfa_builder(syntax).build_many(&texts) {
                 Ok(dfa) => Some(dfa),
                 Err(e) => {
                     // The joint build failed; a per-rule build attributes the failure to its rule.
                     for (name, pattern) in &patterns {
-                        dense::Builder::new()
-                            .syntax(syntax)
+                        dfa_builder(syntax)
                             .build(pattern)
                             .map_err(|e| GrammarError::BadRegex {
                                 class: (*name).to_owned(),
@@ -335,6 +344,16 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(&err, GrammarError::BadRegex { class, .. } if class == "broken"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_regex_is_rejected() {
+        TokenSet::build(&rules(&[("supported", r"\w{10}", false)]), false).unwrap();
+        let err = TokenSet::build(&rules(&[("large", r"\w{100}", false)]), false).unwrap_err();
+        assert!(
+            matches!(&err, GrammarError::BadRegex { class, .. } if class == "large"),
             "{err:?}"
         );
     }
