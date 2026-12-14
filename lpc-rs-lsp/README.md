@@ -27,37 +27,28 @@ editor-specific client configuration is still required.
 
 ### Zed
 
-Zed requires a registered language-server adapter; naming `LPC` and `lpc-rs-lsp`
-in settings does not register them. Until an LPC extension supplies an adapter,
-use the existing C adapter with a binary override in the **mudlib project's**
-`.zed/settings.json`:
+Install the zed-lpc extension, which registers the LPC language and the
+`lpc-rs-lsp` server. Put the following in the open project's
+`.zed/settings.json`, adjusting paths for the mudlib.
 
 ```json
 {
-  "languages": { "C": { "language_servers": ["clangd"] } },
+  "file_types": { "LPC": ["c", "h"] },
+  "languages": { "LPC": { "format_on_save": "off" } },
   "lsp": {
-    "clangd": {
+    "lpc-rs-lsp": {
       "binary": {
-        "path": "/absolute/path/to/lpc-rs/target/debug/lpc-rs-lsp",
-        "arguments": [
-          "--lib-dir", "/absolute/path/to/mudlib",
-          "--config", "/absolute/path/to/driver.env"
-        ]
+        "arguments": ["--lib-dir", "mud/lib", "--config", "dev.env"]
       }
     }
   }
 }
 ```
 
-Omit the `--config` pair if no environment file is needed. The adapter is named
-`clangd`, but the process it launches is `lpc-rs-lsp`; the explicit server list
-also excludes other C servers such as SourceKit. Keep this override local to the
-LPC project so ordinary C projects retain their C server. Syntax highlighting
-still uses Zed's C grammar. Run **editor: restart language server** after changing
-the configuration if the old server remains attached.
-
-See [Zed's language-server configuration documentation](https://zed.dev/docs/configuring-languages#configuring-language-servers)
-for binary overrides.
+Set `lsp.lpc-rs-lsp.binary.path` if the executable is outside the project's
+PATH. Open an object and check that Zed displays LPC. Run
+`editor: restart language server` after updating the executable. The example
+keeps formatting manual so saves preserve existing indentation.
 
 ## Behavior
 
@@ -69,10 +60,19 @@ for binary overrides.
 - Edits clear existing diagnostics immediately; fresh checks run on the next
   save. Results from an older set of buffers are discarded. Closing a file clears
   its results and rechecks remaining objects against the updated set of buffers.
-- Completion suggests built-in efuns matching the identifier prefix at the cursor.
-  Hover shows their signatures and bundled Markdown documentation, even when the
-  surrounding program has syntax errors. Hover is explicitly an efun reference;
-  it does not resolve local functions that shadow an efun.
+- Completion, hover, signature help, go to definition, find references,
+  document highlights and symbol search use the LPC syntax tree. Locals
+  shadow globals. Qualified calls such as `efun::write` keep their namespace.
+  Hover on an efun for its bundled Markdown reference.
+- Go to definition on a literal include or inherit path opens its source.
+  Lookup follows visible declarations through includes, inherits, named
+  parents, auto-includes, auto-inherits and simulated efuns.
+- Rename edits local variables and parameters in the open document. It
+  declines incomplete syntax trees, reserved words, conflicting names and
+  nonlocal symbols. Review the edit preview, especially around macros.
+- Document and selection formatting adjust leading indentation using the
+  editor's tab settings. They leave incomplete files alone and preserve
+  multiline strings, comment interiors and preprocessor continuations.
 - Requests use UTF-16 positions and full document text synchronization.
 
 The server checks source without executing LPC or starting a gamedriver.
@@ -82,11 +82,17 @@ inherited objects currently compile fully.
 
 ## Current limits
 
-This version supports one mudlib configuration per server process. Headers are
-checked through open `.c` objects, not as standalone translation units. It does
-not index unopened objects, watch external disk changes, or provide navigation,
-rename, local-symbol completion, formatting, or parser recovery. Save an open
-object after changing a dependency outside the editor to refresh its diagnostics.
+Each server process uses one mudlib configuration. The compiler checks open
+`.c` objects on open and save, including their headers. Navigation uses
+unexpanded source and can differ from the compiler on conditional code,
+complex macros, multiple inheritance and runtime dispatch. The server skips
+dynamic member lookups and does not rename globals or functions.
+
+The server indexes UTF-8 `.c`, `.h` and `.lpc` files under the mudlib root in
+the background. Results can be partial during startup. The scan skips
+symlinks, hidden directories, binaries, node_modules, target and files over
+2 MiB. Open buffers override disk contents. Restart the language server
+after external changes to refresh the index.
 
 Diagnostic source snapshots are released after each batch of checks. The existing
 compiler and driver continue using their default diagnostic storage.

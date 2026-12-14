@@ -1,6 +1,12 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-changed=grammar");
+    cc::Build::new()
+        .include("grammar")
+        .file("grammar/parser.c")
+        .warnings(false)
+        .compile("tree-sitter-lpc");
     let directory = PathBuf::from("../doc/efun");
     println!("cargo:rerun-if-changed={}", directory.display());
     let mut files: Vec<_> = fs::read_dir(directory)

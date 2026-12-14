@@ -3,13 +3,14 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use lpc_rs::compile_time_config::THREAD_STACK;
 use lpc_rs_utils::config::{Config, ConfigBuilder};
-use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_server::{Connection, ErrorCode, Message, Notification, Response};
 use lsp_types::{
-    CompletionOptions, CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, HoverParams, HoverProviderCapability,
-    InitializeParams, InitializeResult, PositionEncodingKind, PublishDiagnosticsParams,
-    SaveOptions, ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
+    CompletionOptions, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, HoverProviderCapability,
+    InitializeParams, InitializeResult, OneOf, PositionEncodingKind, PublishDiagnosticsParams,
+    RenameOptions, SaveOptions, ServerCapabilities, ServerInfo, SignatureHelpOptions,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, Uri,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -18,7 +19,7 @@ use crate::{
     Args,
     check::{Check, Reports, check},
     documents::{Document, Documents, file_path},
-    efuns,
+    ide::Index,
 };
 
 #[derive(Default)]
@@ -138,46 +139,6 @@ impl State {
         });
         Ok((notifications, job))
     }
-
-    fn request(&self, request: Request) -> Response {
-        let result = match request.method.as_str() {
-            "textDocument/completion" => serde_json::from_value::<CompletionParams>(request.params)
-                .and_then(|params| {
-                    let at = params.text_document_position;
-                    let items = self
-                        .documents
-                        .get(&at.text_document.uri)
-                        .map(|document| efuns::complete(&document.text, at.position))
-                        .unwrap_or_default();
-                    serde_json::to_value(items)
-                }),
-            "textDocument/hover" => {
-                serde_json::from_value::<HoverParams>(request.params).and_then(|params| {
-                    let at = params.text_document_position_params;
-                    let hover = self
-                        .documents
-                        .get(&at.text_document.uri)
-                        .and_then(|document| efuns::hover(&document.text, at.position));
-                    serde_json::to_value(hover)
-                })
-            }
-            _ => {
-                return Response::new_err(
-                    request.id,
-                    ErrorCode::MethodNotFound as i32,
-                    format!("Unsupported method: {}", request.method),
-                );
-            }
-        };
-        match result {
-            Ok(value) => Response::new_ok(request.id, value),
-            Err(error) => Response::new_err(
-                request.id,
-                ErrorCode::InvalidParams as i32,
-                error.to_string(),
-            ),
-        }
-    }
 }
 
 fn capabilities() -> ServerCapabilities {
@@ -193,6 +154,21 @@ fn capabilities() -> ServerCapabilities {
                 ..TextDocumentSyncOptions::default()
             },
         )),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        document_formatting_provider: Some(OneOf::Left(true)),
+        document_range_formatting_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            ..Default::default()
+        }),
         completion_provider: Some(CompletionOptions::default()),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         ..ServerCapabilities::default()
@@ -260,6 +236,8 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
         })?,
     )?;
 
+    let mut index = Index::new(&config);
+    index.scan();
     let state = Arc::new(Mutex::new(State::default()));
     let (jobs, incoming) = flume::unbounded::<Check>();
     let worker_state = state.clone();
@@ -309,7 +287,7 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
                         "server is shutting down".into(),
                     )
                 } else {
-                    state.lock().request(request)
+                    index.request(request)
                 };
                 connection.sender.send(response.into())?;
             }
@@ -324,6 +302,9 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
                 let mut state = state.lock();
                 match state.update(notification) {
                     Ok((notifications, job)) => {
+                        let documents = state.documents.clone();
+                        drop(state);
+                        index.sync(&documents);
                         for notification in notifications {
                             connection.sender.send(notification.into())?;
                         }
@@ -343,6 +324,7 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
 
 #[cfg(test)]
 mod tests {
+    use lsp_server::Request;
     use lsp_types::{Diagnostic, Position, Range};
     use serde_json::json;
 

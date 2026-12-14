@@ -12,6 +12,7 @@ use lsp_server::Connection;
 mod check;
 mod documents;
 mod efuns;
+mod ide;
 mod server;
 
 #[derive(Debug, Parser)]

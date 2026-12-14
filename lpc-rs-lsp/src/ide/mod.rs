@@ -1,0 +1,613 @@
+mod format;
+mod index;
+mod syntax;
+
+use crate::{
+    documents::{byte_offset, file_path, file_uri, range},
+    efuns,
+};
+pub use index::Index;
+use lpc_rs::compiler::lexer::{LexWrapper, Token};
+use lpc_rs_errors::span::HasSpan;
+use lsp_server::{ErrorCode, Request, Response};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentFormattingParams,
+    DocumentRangeFormattingParams, Location, Position, Range, SymbolKind,
+    TextDocumentPositionParams, TextEdit, Uri,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use syntax::{Source, Span, Symbol};
+
+type Binding<'a> = (&'a Source, &'a Symbol);
+
+fn find<'a>(visible: &[Binding<'a>], name: &str) -> Option<Binding<'a>> {
+    visible
+        .iter()
+        .copied()
+        .find(|(file, s)| file.name(s) == name)
+}
+
+fn matches_binding(a: Binding<'_>, b: Binding<'_>) -> bool {
+    a.0.path == b.0.path && a.1.name == b.1.name
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut tokens = LexWrapper::new(name, 0);
+    matches!(tokens.next(),Some(Ok(Token::Id(t))) if t.1==name) && tokens.next().is_none()
+}
+
+fn signature_site(text: &str, byte: usize) -> Option<(Span, u32)> {
+    let mut stack = Vec::new();
+    let mut previous = None;
+    for token in LexWrapper::new(text, 0).flatten() {
+        let span = token.span();
+        if span.l() >= byte {
+            break;
+        }
+        match token {
+            Token::LParen(_) => stack.push((previous.take(), 0)),
+            Token::LBrace(_) | Token::LBracket(_) => stack.push((None, 0)),
+            Token::RParen(_) | Token::RBracket(_) | Token::RBrace(_) => {
+                stack.pop();
+            }
+            Token::Comma(_) => {
+                if let Some((_, n)) = stack.last_mut() {
+                    *n += 1;
+                }
+            }
+            _ => {}
+        }
+        previous = matches!(token, Token::Id(_)).then_some(span.l()..span.r());
+    }
+    stack
+        .into_iter()
+        .rev()
+        .find_map(|(name, n)| Some((name?, n)))
+}
+
+fn signature_help(label: String, active: u32) -> Value {
+    let mut parameters = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for token in LexWrapper::new(&label, 0).flatten() {
+        let span = token.span();
+        if depth == 1 && matches!(token, Token::Comma(_) | Token::RParen(_)) {
+            let param = label[start..span.l()].trim();
+            if !param.is_empty() {
+                parameters.push(json!({"label":param}));
+            }
+            start = span.r();
+        }
+        match token {
+            Token::LParen(_) | Token::LBrace(_) | Token::LBracket(_) => {
+                if depth == 0 {
+                    start = span.r();
+                }
+                depth += 1;
+            }
+            Token::RParen(_) | Token::RBrace(_) | Token::RBracket(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let active = active.min(parameters.len().saturating_sub(1) as u32);
+    json!({"signatures":[{"label":label,"parameters":parameters}],"activeSignature":0,"activeParameter":active})
+}
+
+fn suggestions(
+    source: &Source,
+    word: Span,
+    at: Position,
+    byte: usize,
+    visible: &[Binding<'_>],
+) -> Value {
+    let prefix = &source.text[word.start..byte];
+    let mut names = HashSet::new();
+    let mut items = Vec::new();
+    let edit_range = range(&source.text, word);
+    for &(file, symbol) in visible {
+        let name = file.name(symbol);
+        if !name.starts_with(prefix) || !names.insert(name) {
+            continue;
+        }
+        let kind = match symbol.kind {
+            SymbolKind::FUNCTION => CompletionItemKind::FUNCTION,
+            SymbolKind::CLASS => CompletionItemKind::CLASS,
+            SymbolKind::CONSTANT => CompletionItemKind::CONSTANT,
+            _ => CompletionItemKind::VARIABLE,
+        };
+        items.push(CompletionItem {
+            label: name.into(),
+            kind: Some(kind),
+            detail: Some(symbol.detail.clone()),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                edit_range,
+                name.into(),
+            ))),
+            ..Default::default()
+        });
+    }
+    items.extend(
+        efuns::complete(&source.text, at)
+            .into_iter()
+            .filter(|c| !names.contains(c.label.as_str())),
+    );
+    json!(items)
+}
+
+fn symbols<'a>(files: impl Iterator<Item = &'a Source>, query: &str, limit: usize) -> Value {
+    let query = query.to_lowercase();
+    let mut results = Vec::new();
+    for file in files {
+        for symbol in &file.symbols {
+            let name = file.name(symbol);
+            if symbol.scope.is_some() || symbol.prototype || !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            results.push(json!({"name":name,"kind":symbol.kind,"location":file.location(symbol.name.clone())}));
+            if results.len() == limit {
+                return Value::Array(results);
+            }
+        }
+    }
+    Value::Array(results)
+}
+
+impl Index {
+    pub fn request(&self, request: Request) -> Response {
+        let method = request.method.as_str();
+        let result = self.run(method, request.params);
+        match result {
+            Ok(value) => Response::new_ok(request.id, value),
+            Err(message) if message == "unsupported" => Response::new_err(
+                request.id,
+                ErrorCode::MethodNotFound as i32,
+                format!("Unsupported method: {method}"),
+            ),
+            Err(message) => Response::new_err(request.id, ErrorCode::InvalidParams as i32, message),
+        }
+    }
+
+    fn run(&self, method: &str, params: Value) -> Result<Value, String> {
+        let files = self.files.read();
+        if method == "workspace/symbol" {
+            let query = params["query"].as_str().ok_or("Missing symbol query")?;
+            return Ok(symbols(files.values().map(|s| s.as_ref()), query, 256));
+        }
+        if !matches!(
+            method,
+            "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/documentHighlight"
+                | "textDocument/documentSymbol"
+                | "textDocument/hover"
+                | "textDocument/completion"
+                | "textDocument/prepareRename"
+                | "textDocument/rename"
+                | "textDocument/signatureHelp"
+                | "textDocument/formatting"
+                | "textDocument/rangeFormatting"
+        ) {
+            return Err("unsupported".into());
+        }
+        let uri: Uri = serde_json::from_value(params["textDocument"]["uri"].clone())
+            .map_err(|e| e.to_string())?;
+        let Some(source) = file_path(&uri).and_then(|path| files.get(&path)) else {
+            return Ok(Value::Null);
+        };
+        match method {
+            "textDocument/documentSymbol" => {
+                return Ok(symbols(std::iter::once(source.as_ref()), "", usize::MAX));
+            }
+            "textDocument/formatting" => {
+                let p: DocumentFormattingParams =
+                    serde_json::from_value(params).map_err(|e| e.to_string())?;
+                return Ok(json!(format::format(&source.text, &p.options, None)));
+            }
+            "textDocument/rangeFormatting" => {
+                let p: DocumentRangeFormattingParams =
+                    serde_json::from_value(params).map_err(|e| e.to_string())?;
+                return Ok(json!(format::format(
+                    &source.text,
+                    &p.options,
+                    Some(p.range)
+                )));
+            }
+            _ => {}
+        }
+        let at: TextDocumentPositionParams =
+            serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+        let Some(byte) = byte_offset(&source.text, at.position) else {
+            return Ok(Value::Null);
+        };
+        if method == "textDocument/definition"
+            && let Some(path) = self.link_at(source, byte)
+        {
+            return Ok(json!(Location::new(
+                file_uri(&path).ok_or("Invalid file path")?,
+                Range::default()
+            )));
+        }
+        if method == "textDocument/signatureHelp" {
+            let Some((word, n)) = signature_site(&source.text, byte) else {
+                return Ok(Value::Null);
+            };
+            let visible = self.visible(&files, source, &word);
+            let name = &source.text[word.clone()];
+            let label = if let Some((_, s)) = find(&visible, name) {
+                (s.kind == SymbolKind::FUNCTION).then(|| s.detail.clone())
+            } else {
+                efuns::signature(&source.text, word.start)
+            };
+            return Ok(label.map_or(Value::Null, |label| signature_help(label, n)));
+        }
+        let Some(word) = source.word(byte) else {
+            return Ok(match method {
+                "textDocument/completion" => json!(efuns::complete(&source.text, at.position)),
+                "textDocument/hover" => json!(efuns::hover(&source.text, at.position)),
+                _ => Value::Null,
+            });
+        };
+        let visible = self.visible(&files, source, &word);
+        if method == "textDocument/completion" {
+            return Ok(suggestions(source, word, at.position, byte, &visible));
+        }
+        let name = &source.text[word.clone()];
+        let Some(target) = find(&visible, name) else {
+            return Ok(if method == "textDocument/hover" {
+                json!(efuns::hover(&source.text, at.position))
+            } else {
+                Value::Null
+            });
+        };
+        let (owner, symbol) = target;
+        match method {
+            "textDocument/definition" => Ok(json!(owner.location(symbol.name.clone()))),
+            "textDocument/hover" => {
+                let path = owner.path.strip_prefix(&self.root).unwrap_or(&owner.path);
+                Ok(
+                    json!({"range":range(&source.text,word),"contents":{"kind":"markdown","value":format!("~~~lpc\n{}\n~~~\n\n`{}`",symbol.detail,path.display())}}),
+                )
+            }
+            "textDocument/prepareRename" | "textDocument/rename" => {
+                if symbol.scope.is_none() || source.errors || source.path != owner.path {
+                    return if method == "textDocument/prepareRename" {
+                        Ok(Value::Null)
+                    } else {
+                        Err("Rename requires a local variable or parameter in a complete syntax tree".into())
+                    };
+                }
+
+                if method == "textDocument/prepareRename" {
+                    return Ok(json!(range(&source.text, word)));
+                }
+                let new = params["newName"].as_str().ok_or("Missing new name")?;
+                if !valid_name(new)
+                    || source.words.iter().any(|w| &source.text[w.clone()] == new)
+                    || find(&visible, new).is_some()
+                {
+                    return Err("Choose an unused, valid LPC identifier".into());
+                }
+                let changes: Vec<_> = self
+                    .occurrences(&files, source, target, true)
+                    .into_iter()
+                    .map(|r| TextEdit::new(r, new.into()))
+                    .collect();
+                Ok(json!({"changes":{(uri.as_str()):changes}}))
+            }
+            "textDocument/documentHighlight" => Ok(Value::Array(
+                self.occurrences(&files, source, target, true)
+                    .into_iter()
+                    .map(|r| json!({"range":r}))
+                    .collect(),
+            )),
+            "textDocument/references" => {
+                let include = params["context"]["includeDeclaration"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let mut locations = vec![];
+                for file in files.values() {
+                    if (symbol.scope.is_some() || symbol.private) && file.path != owner.path {
+                        continue;
+                    }
+                    if file.text.contains(name)
+                        && let Some(uri) = file_uri(&file.path)
+                    {
+                        locations.extend(
+                            self.occurrences(&files, file, target, include)
+                                .into_iter()
+                                .map(|r| Location::new(uri.clone(), r)),
+                        );
+                    }
+                }
+                Ok(json!(locations))
+            }
+            _ => Err("unsupported".into()),
+        }
+    }
+    fn occurrences(
+        &self,
+        files: &index::Files,
+        file: &Source,
+        target: Binding<'_>,
+        include: bool,
+    ) -> Vec<Range> {
+        let name = target.0.name(target.1);
+        let mut global = None;
+        let mut ranges = Vec::new();
+        for word in &file.words {
+            if &file.text[word.clone()] != name
+                || (!include && file.path == target.0.path && *word == target.1.name)
+            {
+                continue;
+            }
+            let before = file.text[..word.start].trim_end();
+            if before.ends_with("->") || before.ends_with('.') {
+                continue;
+            }
+            let binding = if before.ends_with("::") {
+                find(&self.visible(files, file, word), name)
+            } else if let Some(local) = file
+                .symbols
+                .iter()
+                .filter(|s| s.visible_at(word.start) && file.name(s) == name)
+                .max_by_key(|s| s.name.start)
+            {
+                Some((file, local))
+            } else if target.1.scope.is_none() {
+                *global.get_or_insert_with(|| find(&self.visible(files, file, &(0..0)), name))
+            } else {
+                None
+            };
+            if binding.is_some_and(|s| matches_binding(s, target)) {
+                ranges.push(range(&file.text, word.clone()));
+            }
+        }
+        ranges
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{Document, Documents, position};
+    use lpc_rs_utils::config::ConfigBuilder;
+    use std::fs;
+
+    struct Project {
+        dir: tempfile::TempDir,
+        index: Index,
+        docs: Documents,
+    }
+    impl Project {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap();
+            Self {
+                index: Index::new(&config),
+                dir,
+                docs: Documents::default(),
+            }
+        }
+        fn open(&mut self, path: &str, text: &str) -> Uri {
+            let path = self.dir.path().join(path);
+            let uri = file_uri(&path).unwrap();
+            let version = self.docs.get(&uri).map_or(1, |d| d.version + 1);
+            self.docs.insert(
+                uri.clone(),
+                Document {
+                    path,
+                    version,
+                    text: text.into(),
+                },
+            );
+            self.index.sync(&self.docs);
+            uri
+        }
+        fn params(&self, uri: &Uri, marker: &str) -> Value {
+            let text = &self.docs[uri].text;
+            let at = position(text, text.rfind(marker).unwrap());
+            json!({"textDocument":{"uri":uri},"position":at})
+        }
+    }
+
+    #[test]
+    fn navigation_observes_inherits_includes_and_unsaved_edits() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("base.c"),
+            "int inherited(int count) { return count; }",
+        )
+        .unwrap();
+        fs::write(p.dir.path().join("defs.h"), "#define LIMIT 5\n").unwrap();
+        let uri=p.open("child.c","inherit \"/base\" parent;\n#include \"defs.h\"\nint go(){ return parent::inherited(LIMIT); }");
+        let at = p.params(&uri, "inherited");
+        let target = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert!(target["uri"].as_str().unwrap().ends_with("/base.c"));
+        let at_header = p.params(&uri, "defs.h");
+        assert!(
+            p.index.run("textDocument/definition", at_header).unwrap()["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/defs.h")
+        );
+        assert!(
+            p.index
+                .run("textDocument/hover", p.params(&uri, "LIMIT"))
+                .unwrap()
+                .to_string()
+                .contains("#define LIMIT 5")
+        );
+        let base = p.open("base.c", "\nint inherited(int changed) {return changed;}");
+        assert_eq!(
+            p.index.run("textDocument/definition", at.clone()).unwrap()["range"]["start"]["line"],
+            1
+        );
+        assert!(
+            p.index
+                .run("textDocument/hover", at.clone())
+                .unwrap()
+                .to_string()
+                .contains("changed")
+        );
+        let refs = p.index.run("textDocument/references", at.clone()).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 1);
+        assert_eq!(refs[0]["uri"], json!(uri));
+        p.docs.remove(&base);
+        p.index.sync(&p.docs);
+        assert_eq!(
+            p.index.run("textDocument/definition", at).unwrap()["range"]["start"]["line"],
+            0
+        );
+    }
+
+    #[test]
+    fn rename_respects_scopes_comments_strings_and_member_names() {
+        let mut p = Project::new();
+        let uri = p.open(
+            "test.c",
+            r#"int f(int n) {
+            string label="🌱 n"; // n
+            {int n=1; write(n);}
+            ob->n(n);
+            return n;
+        }"#,
+        );
+        let mut at = p.params(&uri, "n;");
+        at["newName"] = json!("count");
+        let edit = p.index.run("textDocument/rename", at.clone()).unwrap();
+        let changes = edit["changes"][uri.as_str()].as_array().unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|c| c["range"]["start"]["line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![0, 3, 4]
+        );
+        for bad in ["int", "n n", "label", "f", ""] {
+            at["newName"] = json!(bad);
+            assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        }
+        assert_eq!(
+            p.index
+                .run("textDocument/prepareRename", p.params(&uri, "f("))
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn completion_and_hover_prefer_the_nearest_declaration() {
+        let mut p = Project::new();
+        let uri=p.open("test.c","int write(int n) {return n;}\nint go(int input) { int total = input; return write(total); }");
+        let at = p.params(&uri, "write(");
+        let hover = p.index.run("textDocument/hover", at.clone()).unwrap();
+        assert!(hover.to_string().contains("int write(int n)"));
+        let mut prefix = at;
+        prefix["position"]["character"] =
+            json!(prefix["position"]["character"].as_u64().unwrap() + 3);
+        let items = p.index.run("textDocument/completion", prefix).unwrap();
+        assert_eq!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["label"] == "write")
+                .count(),
+            1
+        );
+        let at = p.params(&uri, "total)");
+        assert!(
+            p.index
+                .run("textDocument/completion", at)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["label"] == "input")
+        );
+        let explicit = p.open(
+            "other.c",
+            "int write(int n){return n;} void f(){efun::write(1);}",
+        );
+        assert!(
+            p.index
+                .run("textDocument/hover", p.params(&explicit, "write(1"))
+                .unwrap()
+                .to_string()
+                .contains("Built-in efun")
+        );
+    }
+
+    #[test]
+    fn signature_help_handles_nested_defaults() {
+        let help = signature_help("mixed run(string s, int *xs = ({1, 2}))".into(), 1);
+        assert_eq!(help["activeParameter"], 1);
+        assert_eq!(
+            help["signatures"][0]["parameters"][1]["label"],
+            "int *xs = ({1, 2})"
+        );
+    }
+
+    #[test]
+    fn private_globals_and_dynamic_members_stay_out_of_other_objects() {
+        let mut p = Project::new();
+        p.open(
+            "parent.c",
+            "private int hidden; private int secret() {return hidden;}",
+        );
+        let uri = p.open(
+            "child.c",
+            "inherit \"/parent\"; int run(int n){ob->n(); return hidden;}",
+        );
+        assert_eq!(
+            p.index
+                .run("textDocument/definition", p.params(&uri, "hidden"))
+                .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            p.index
+                .run("textDocument/definition", p.params(&uri, "n()"))
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn nested_calls_count_only_outer_arguments() {
+        let src = "void foo(){ run(g(1,2), ({3,4}), ";
+        let (span, n) = signature_site(src, src.len()).unwrap();
+        assert_eq!((&src[span], n), ("run", 2));
+    }
+
+    #[test]
+    fn workspace_and_document_symbols_do_not_leak_locals() {
+        let mut p = Project::new();
+        let uri = p.open(
+            "a.c",
+            "private int number; int get(){int local=0; return number;}",
+        );
+        let symbols = p
+            .index
+            .run(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+            )
+            .unwrap();
+        assert_eq!(symbols.as_array().unwrap().len(), 2);
+        let matching = p
+            .index
+            .run("workspace/symbol", json!({"query":"GET"}))
+            .unwrap();
+        assert_eq!(matching[0]["name"], "get");
+    }
+}

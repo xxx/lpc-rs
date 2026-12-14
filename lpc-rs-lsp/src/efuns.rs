@@ -21,7 +21,7 @@ fn identifier(text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
             break;
         }
         if matches!(token, Token::Id(_)) && byte <= span.r() {
-            if matches!(previous, Some(Token::CallOther(_)))
+            if matches!(previous, Some(Token::CallOther(_) | Token::Dot(_)))
                 || (matches!(previous, Some(Token::ColonColon(_)))
                     && !matches!(before_previous, Some(Token::Efun(_))))
             {
@@ -33,6 +33,13 @@ fn identifier(text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
         previous = Some(token);
     }
     None
+}
+
+pub fn signature(text: &str, byte: usize) -> Option<String> {
+    let word = identifier(text, byte)?;
+    EFUN_PROTOTYPES
+        .get(&text[word])
+        .map(|proto| proto.to_string())
 }
 
 fn help(name: &str) -> MarkupContent {
