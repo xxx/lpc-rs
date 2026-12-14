@@ -112,6 +112,8 @@ Send an empty object for `receiver_types` to clear it.
 - Go to definition on a literal include or inherit path opens its source.
   Lookup follows visible declarations through includes, inherits, named
   parents, auto-includes, auto-inherits and simulated efuns.
+- Type `::` for inherited functions, `parent::` for a named parent or
+  `efun::` for built-ins. Completion works before the first letter of the name.
 - Type `->` after a known receiver to list its public methods. Navigation,
   references, signatures and hover use the same lookup. This covers
   `this_object()`, literal object paths and simple object macros from headers.
@@ -119,11 +121,12 @@ Send an empty object for `receiver_types` to clear it.
   for open objects. Changing a buffer discards those results until the next
   successful check.
 - Rename works for locals, parameters and unambiguous functions and globals.
-  Private declarations stay within the defining object. Other project renames
-  require the background scan to finish. The server rejects nonlocal renames
-  when it finds uncertain references, matching callback strings or macros,
-  documented driver hooks, or conflicting names in affected files. Review the
-  proposed edits before applying them.
+  A macro that may refer to a local binding prevents its rename. Function
+  and global renames require a completed workspace scan. The server declines
+  to rename private declarations in textual includes and checks descendant
+  objects for name conflicts even when they never use the original name.
+  Uncertain references, matching callback strings or macros, and documented
+  driver hooks can also prevent a rename. Review edits before applying them.
 - Document and selection formatting adjust leading indentation using the
   editor's tab settings. They leave incomplete files alone and preserve
   multiline strings, comment interiors and preprocessor continuations.

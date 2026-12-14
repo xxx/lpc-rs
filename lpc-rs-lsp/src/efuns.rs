@@ -12,6 +12,28 @@ use crate::documents::{byte_offset, range};
 
 include!(concat!(env!("OUT_DIR"), "/efun_docs.rs"));
 
+/// An empty namespace selects all inherited functions.
+pub fn namespace(text: &str, byte: usize) -> Option<&str> {
+    if !text[..byte].ends_with("::") {
+        return None;
+    }
+    let mut previous = None;
+    for token in LexWrapper::new(text, 0).flatten() {
+        if token.span().r() > byte {
+            break;
+        }
+        if matches!(&token,Token::ColonColon(span) if span.r()==byte) {
+            return Some(match previous {
+                Some(Token::Efun(_)) => "efun",
+                Some(Token::Id(name)) => &text[name.0.l()..name.0.r()],
+                _ => "",
+            });
+        }
+        previous = Some(token);
+    }
+    None
+}
+
 fn identifier(text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
     let mut previous = None;
     let mut before_previous = None;
@@ -54,7 +76,9 @@ pub fn complete(text: &str, at: Position) -> Vec<CompletionItem> {
     let Some(byte) = byte_offset(text, at) else {
         return vec![];
     };
-    let Some(word) = identifier(text, byte) else {
+    let Some(word) = identifier(text, byte)
+        .or_else(|| (namespace(text, byte) == Some("efun")).then_some(byte..byte))
+    else {
         return vec![];
     };
     let prefix = &text[word.start..byte];

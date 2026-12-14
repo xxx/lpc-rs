@@ -45,7 +45,6 @@ pub struct Link {
     pub namespace: Option<String>,
     pub inherit: bool,
     pub system: bool,
-    pub resolved: std::sync::OnceLock<PathBuf>,
 }
 
 pub struct Source {
@@ -321,7 +320,6 @@ impl Source {
             namespace,
             inherit,
             system,
-            resolved: Default::default(),
         });
     }
 

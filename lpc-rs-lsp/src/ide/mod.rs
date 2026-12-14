@@ -263,8 +263,10 @@ impl Index {
             return Ok(signature.unwrap_or(Value::Null));
         }
         let word = source.word(byte).or_else(|| {
-            (method == "textDocument/completion" && source.text[..byte].ends_with("->"))
-                .then_some(byte..byte)
+            (method == "textDocument/completion"
+                && (source.text[..byte].ends_with("->")
+                    || efuns::namespace(&source.text, byte).is_some()))
+            .then_some(byte..byte)
         });
         let Some(word) = word else {
             return Ok(match method {
@@ -319,7 +321,7 @@ impl Index {
                 }
                 if symbol.scope.is_none() {
                     if method == "textDocument/prepareRename" {
-                        return Ok(if self.renameable(target) {
+                        return Ok(if self.check_renameable(&files, target).is_ok() {
                             json!(range(&source.text, word))
                         } else {
                             Value::Null
@@ -339,11 +341,27 @@ impl Index {
                     };
                 }
 
+                let contexts = self.textual_sources(&files, source);
+                if contexts
+                    .iter()
+                    .any(|file| rename::macro_mentions(&file.text, name))
+                {
+                    return if method == "textDocument/prepareRename" {
+                        Ok(Value::Null)
+                    } else {
+                        Err(format!(
+                            "A macro may refer to {name} in this compilation unit"
+                        ))
+                    };
+                }
                 if method == "textDocument/prepareRename" {
                     return Ok(json!(range(&source.text, word)));
                 }
                 let new = params["newName"].as_str().ok_or("Missing new name")?;
                 if !valid_name(new)
+                    || contexts
+                        .iter()
+                        .any(|file| rename::macro_mentions(&file.text, new))
                     || source.words.iter().any(|w| &source.text[w.clone()] == new)
                     || find(&visible, new).is_some()
                 {
@@ -437,6 +455,8 @@ mod tests {
     use crate::documents::{Document, Documents, position};
     use lpc_rs_utils::config::ConfigBuilder;
     use std::fs;
+
+    mod resolution;
 
     struct Project {
         dir: tempfile::TempDir,
@@ -816,6 +836,10 @@ int go() { return parent::value() + (ROOT + "other")->value(); }
         let uri=p.open("private.c","private int stored_value; // stored_value\nprivate int get_value() { return stored_value; }");
         let mut at = p.params(&uri, "stored_value;");
         at["newName"] = json!("stored_count");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        p.index
+            .scanned
+            .store(true, std::sync::atomic::Ordering::Release);
         let edit = p.index.run("textDocument/rename", at.clone()).unwrap();
         assert_eq!(edit["changes"][uri.as_str()].as_array().unwrap().len(), 2);
         at["newName"] = json!("get_value");

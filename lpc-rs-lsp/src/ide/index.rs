@@ -1,8 +1,10 @@
 use super::syntax::{Link, Source, Span, Symbol, parse, parser};
 use crate::documents::Documents;
+use lpc_rs_core::lpc_path::LibRoot;
 use lpc_rs_utils::config::Config;
 use parking_lot::RwLock;
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -21,7 +23,10 @@ pub struct Index {
     pub files: Arc<RwLock<Files>>,
     pub root: PathBuf,
     includes: Vec<PathBuf>,
-    implicit: Vec<PathBuf>,
+    pub(super) implicit: Vec<PathBuf>,
+    pub(super) auto_include: Option<PathBuf>,
+    auto_inherit: Option<PathBuf>,
+    probes: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     pub(super) open: HashMap<PathBuf, i32>,
     pub(super) scanned: Arc<AtomicBool>,
     parser: Parser,
@@ -57,11 +62,13 @@ impl Index {
         let includes = config
             .system_include_dirs
             .iter()
-            .map(|s| resolve(s))
+            .map(|s| PathBuf::from(s.as_str()))
             .collect();
+        let auto_include = config.auto_include_file.map(|s| resolve(&s));
+        let auto_inherit = config.auto_inherit_file.map(|s| object(resolve(&s)));
         let implicit = [
-            config.auto_include_file.map(|s| resolve(&s)),
-            config.auto_inherit_file.map(|s| object(resolve(&s))),
+            auto_include.clone(),
+            auto_inherit.clone(),
             config.simul_efun_file.map(|s| object(resolve(&s))),
         ]
         .into_iter()
@@ -72,6 +79,9 @@ impl Index {
             root,
             includes,
             implicit,
+            auto_include,
+            auto_inherit,
+            probes: RefCell::default(),
             open: HashMap::new(),
             scanned: Default::default(),
             parser: parser(),
@@ -125,7 +135,7 @@ impl Index {
         });
     }
 
-    fn target(&self, source: &Source, link: &Link) -> Option<PathBuf> {
+    pub(super) fn target(&self, source: &Source, link: &Link) -> Option<PathBuf> {
         if link.inherit
             && let Some(path) = self
                 .analysis
@@ -137,39 +147,43 @@ impl Index {
         if link.path.is_empty() {
             return None;
         }
-        if let Some(target) = link.resolved.get() {
-            return Some(target.clone());
-        }
-        let name = link.path.trim_start_matches('/');
-        let mut dirs = vec![];
-        if !link.path.starts_with('/') {
-            if !link.system {
-                dirs.push(source.path.parent()?);
-            }
-            if !link.inherit {
-                dirs.extend(self.includes.iter().map(PathBuf::as_path));
-            }
-        }
-        dirs.push(&self.root);
-        dirs.into_iter().find_map(|dir| {
-            let mut path = dir.join(name);
+        let local = source.path.parent()?.strip_prefix(&self.root).ok()?;
+        let probe = |dir: &Path| {
+            let resolved = LibRoot::new(&self.root).resolve(&link.path, dir).ok()?;
+            let mut path = resolved.server().to_owned();
             if link.inherit {
                 path = object(path);
             }
-            let path = path
-                .canonicalize()
-                .ok()
-                .or_else(|| self.open.contains_key(&path).then_some(path))?;
-            if !path.starts_with(&self.root) {
-                return None;
-            }
-            Some(link.resolved.get_or_init(|| path).clone())
-        })
+            self.probes
+                .borrow_mut()
+                .entry(path)
+                .or_insert_with_key(|path| {
+                    let target = if self.open.contains_key(path) {
+                        path.clone()
+                    } else {
+                        path.canonicalize().ok()?
+                    };
+                    target.starts_with(&self.root).then_some(target)
+                })
+                .clone()
+        };
+        if link.path.starts_with('/') || link.inherit {
+            return probe(local);
+        }
+        let system = || self.includes.iter().find_map(|dir| probe(dir));
+        if link.system {
+            system().or_else(|| probe(local))
+        } else {
+            probe(local).or_else(system)
+        }
     }
 
     pub fn sync(&mut self, documents: &Documents) {
         let mut queue = Vec::new();
-        let old_count = self.open.len();
+        // Header priority can change even when the including buffer has not changed.
+        self.probes.get_mut().clear();
+        let paths_changed = self.open.len() != documents.len()
+            || documents.values().any(|d| !self.open.contains_key(&d.path));
         for doc in documents.values() {
             if self.open.insert(doc.path.clone(), doc.version) == Some(doc.version)
                 && self
@@ -197,7 +211,9 @@ impl Index {
             }
             false
         });
-        if queue.is_empty() && old_count == self.open.len() {
+        if paths_changed {
+            queue.extend(self.open.keys().cloned());
+        } else if queue.is_empty() {
             return;
         }
         self.analysis.clear();
@@ -321,11 +337,7 @@ impl Index {
         if before.ends_with('.') {
             return vec![];
         }
-        let namespace = before.strip_suffix("::").map(|s| {
-            s.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or("")
-        });
+        let namespace = crate::efuns::namespace(&source.text, before.len());
         if namespace == Some("efun") {
             return vec![];
         }
@@ -346,6 +358,12 @@ impl Index {
             stack.extend(self.implicit.iter().rev().map(PathBuf::as_path));
             stack.push(&source.path);
         } else {
+            if namespace == Some("")
+                && let Some(parent) = &self.auto_inherit
+                && parent != &source.path
+            {
+                stack.push(parent);
+            }
             let explicit = source
                 .links
                 .iter()
@@ -374,6 +392,7 @@ impl Index {
                     .iter()
                     .filter(|s| {
                         s.scope.is_none()
+                            && (namespace.is_none() || s.kind == lsp_types::SymbolKind::FUNCTION)
                             && !s.prototype
                             && (!s.private || file.path == source.path)
                     })
