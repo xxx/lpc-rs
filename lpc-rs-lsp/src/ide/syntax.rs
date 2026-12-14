@@ -20,6 +20,7 @@ pub struct Symbol {
     pub public: bool,
     pub prototype: bool,
     pub native: bool,
+    pub conditional: bool,
 }
 
 impl Symbol {
@@ -260,6 +261,10 @@ impl Source {
                 scope: visibility.clone(),
                 private: visibility_flag == Visibility::Private,
                 public: visibility_flag == Visibility::Public,
+                conditional: kind == SymbolKind::FUNCTION
+                    && node
+                        .parent()
+                        .is_some_and(|p| p.kind().starts_with("preproc_")),
                 native: kind == SymbolKind::FUNCTION && body.is_some_and(|b| b.kind() == "="),
                 prototype: kind == SymbolKind::FUNCTION && body.is_some_and(|b| b.kind() == ";"),
             });
@@ -321,6 +326,15 @@ impl Source {
             inherit,
             system,
         });
+    }
+
+    // Mudlibs may keep a native stub and an LPC implementation in separate branches.
+    pub fn method_definitions(&self) -> impl Iterator<Item = &Symbol> {
+        self.symbols
+            .iter()
+            .filter(|s| !s.native)
+            .chain(self.symbols.iter().filter(|s| s.native))
+            .filter(|s| s.kind == SymbolKind::FUNCTION && !s.prototype)
     }
 
     pub fn name(&self, s: &Symbol) -> &str {

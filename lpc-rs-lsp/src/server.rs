@@ -249,7 +249,7 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
         })?,
     )?;
 
-    let mut index = Index::new(&config);
+    let mut index = Index::new(config.clone());
     if let Some(options) = options {
         index.configure_receivers(&options);
     }
@@ -340,7 +340,7 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
                     if let Some(analysis) = analysis {
                         index.apply_analysis(analysis);
                     }
-                    index.request(request)
+                    runtime.block_on(index.request(request))
                 };
                 connection.sender.send(response.into())?;
             }

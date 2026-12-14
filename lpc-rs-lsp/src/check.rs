@@ -30,7 +30,7 @@ pub struct Check {
 
 #[cfg(test)]
 async fn check(job: &Check, config: Arc<Config>) -> Reports {
-    let mut index = crate::ide::Index::new(&config);
+    let mut index = crate::ide::Index::new(config.clone());
     index.sync(&job.documents);
     let candidates = crate::ide::include_candidates(&index.files.read(), &job.documents);
     check_with_analysis(job, config, candidates).await.0
@@ -536,7 +536,7 @@ mod tests {
             "#define FROM_OWNER 4\n#include \"wrapper.c\"\n",
         )
         .unwrap();
-        let mut index = crate::ide::Index::new(&config);
+        let mut index = crate::ide::Index::new(config.clone());
         index.sync(&job.documents);
         let (done, finished) = flume::bounded(1);
         index.scan(move || done.send(()).unwrap());

@@ -21,13 +21,15 @@ use super::{
 
 pub(super) enum Receiver {
     Known(PathBuf),
+    MissingLiteral,
     Hint(PathBuf),
 }
 
 impl Receiver {
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> Option<&Path> {
         match self {
-            Self::Known(path) | Self::Hint(path) => path,
+            Self::Known(path) | Self::Hint(path) => Some(path),
+            Self::MissingLiteral => None,
         }
     }
 }
@@ -180,17 +182,17 @@ impl Index {
                     .strip_prefix('"')
                     .and_then(|s| s.strip_suffix('"'))
             {
+                // A missing literal still names a specific object, even before the next compiler check.
                 if !literal.starts_with('/') || literal.contains(['"', '\\']) {
-                    return None;
+                    return Some(Receiver::MissingLiteral);
                 }
                 let path = object(self.root.join(literal.trim_start_matches('/')));
-                let canonical = path
+                let target = path
                     .canonicalize()
                     .ok()
-                    .or_else(|| self.open.contains_key(&path).then_some(path))?;
-                return canonical
-                    .starts_with(&self.root)
-                    .then_some(Receiver::Known(canonical));
+                    .or_else(|| self.open.contains_key(&path).then_some(path))
+                    .filter(|p| p.starts_with(&self.root));
+                return Some(target.map_or(Receiver::MissingLiteral, Receiver::Known));
             }
             let mut explicit = false;
             if let Some((name, efun)) = call(expression) {

@@ -28,7 +28,7 @@ pub fn file_uri(path: &Path) -> Option<Uri> {
 }
 
 /// An immutable view of the buffers used for one batch of checks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Overlay {
     files: HashMap<PathBuf, Arc<str>>,
     recording: parking_lot::Mutex<Option<HashSet<PathBuf>>>,

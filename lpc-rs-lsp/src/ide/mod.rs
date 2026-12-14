@@ -1,4 +1,5 @@
 pub(crate) mod analysis;
+mod definition;
 mod docs;
 mod format;
 mod index;
@@ -169,9 +170,9 @@ fn symbols<'a>(files: impl Iterator<Item = &'a Source>, query: &str, limit: usiz
 }
 
 impl Index {
-    pub fn request(&mut self, request: Request) -> Response {
+    pub async fn request(&mut self, request: Request) -> Response {
         let method = request.method.as_str();
-        let result = self.run(method, request.params);
+        let result = self.dispatch(method, request.params).await;
         match result {
             Ok(value) => Response::new_ok(request.id, value),
             Err(message) if message == "unsupported" => Response::new_err(
@@ -183,7 +184,7 @@ impl Index {
         }
     }
 
-    fn run(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    async fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if method == "workspace/symbol" {
             let files = self.files.read();
             let query = params["query"].as_str().ok_or("Missing symbol query")?;
@@ -237,13 +238,8 @@ impl Index {
         let Some(byte) = byte_offset(&source.text, at.position) else {
             return Ok(Value::Null);
         };
-        if method == "textDocument/definition"
-            && let Some(path) = self.link_at(source, byte)
-        {
-            return Ok(json!(Location::new(
-                file_uri(&path).ok_or("Invalid file path")?,
-                Range::default()
-            )));
+        if method == "textDocument/definition" {
+            return Ok(json!(self.definition(source, byte).await));
         }
         if method == "textDocument/signatureHelp" {
             let Some((word, n)) = signature_site(&source.text, byte) else {
@@ -275,7 +271,7 @@ impl Index {
                 _ => Value::Null,
             });
         };
-        let hint = self.prepare_receiver(&source.path, &word);
+        let receiver = self.prepare_receiver(&source.path, &word);
         let files = self.files.read();
         let visible = self.visible(&files, source, &word);
         if method == "textDocument/completion" {
@@ -291,7 +287,6 @@ impl Index {
         };
         let (owner, symbol) = target;
         match method {
-            "textDocument/definition" => Ok(json!(owner.location(symbol.name.clone()))),
             "textDocument/hover" => {
                 let path = owner.path.strip_prefix(&self.root).unwrap_or(&owner.path);
                 let mut value = format!("~~~lpc\n{}\n~~~", symbol.detail);
@@ -300,7 +295,7 @@ impl Index {
                     value.push_str(&docs.value);
                 }
                 value.push_str(&format!("\n\n`{}`", path.display()));
-                if let Some(path) = hint {
+                if let Some(receiver::Receiver::Hint(path)) = receiver {
                     let relative = path.strip_prefix(&self.root).unwrap_or(&path);
                     value.push_str(&format!(
                         "\n\nUsing the configured receiver hint `/{}`.",
@@ -312,7 +307,7 @@ impl Index {
                 )
             }
             "textDocument/prepareRename" | "textDocument/rename" => {
-                if hint.is_some() {
+                if matches!(receiver, Some(receiver::Receiver::Hint(_))) {
                     return if method == "textDocument/prepareRename" {
                         Ok(Value::Null)
                     } else {
@@ -458,6 +453,20 @@ mod tests {
 
     mod resolution;
 
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    impl Index {
+        fn run(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            block_on(self.dispatch(method, params))
+        }
+    }
+
     struct Project {
         dir: tempfile::TempDir,
         index: Index,
@@ -471,7 +480,7 @@ mod tests {
                 .build()
                 .unwrap();
             Self {
-                index: Index::new(&config),
+                index: Index::new(config.into()),
                 dir,
                 docs: Documents::default(),
             }
@@ -746,8 +755,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn compiler_paths_follow_macro_expansion_until_the_document_changes() {
+    #[test]
+    fn compiler_paths_follow_macro_expansion_until_the_document_changes() {
         use crate::check::{Check, check_with_analysis};
         let mut p = Project::new();
         let config = ConfigBuilder::default()
@@ -768,7 +777,7 @@ int go() { return parent::value() + (ROOT + "other")->value(); }
             documents: p.docs.clone(),
         };
         let (reports, analysis) =
-            check_with_analysis(&job, config.into(), Default::default()).await;
+            block_on(check_with_analysis(&job, config.into(), Default::default()));
         assert!(reports[&uri].is_empty(), "{reports:?}");
         p.index.apply_analysis(analysis);
         let target = p
@@ -793,12 +802,9 @@ int go() { return parent::value() + (ROOT + "other")->value(); }
             "{remote}"
         );
         p.open("child.c", &p.docs[&uri].text.replace("other", "moved"));
-        assert!(
-            p.index
-                .run("textDocument/definition", at)
-                .unwrap()
-                .is_null()
-        );
+        let choices = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert!(choices.is_array(), "{choices}");
+        assert!(p.index.run("textDocument/hover", at).unwrap().is_null());
     }
 
     #[test]
@@ -970,12 +976,9 @@ int f(){return this_object()->test_method();}"#,
                 .contains("receiver hint")
         );
         p.index.configure_receivers(&json!({"receiver_types":{}}));
-        assert!(
-            p.index
-                .run("textDocument/definition", at)
-                .unwrap()
-                .is_null()
-        );
+        let choices = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert!(choices.is_array(), "{choices}");
+        assert!(p.index.run("textDocument/hover", at).unwrap().is_null());
     }
 
     #[test]
@@ -1044,18 +1047,27 @@ int f(){return this_object()->test_method();}"#,
                 .index
                 .run("textDocument/definition", p.params(&uri, "points"))
                 .unwrap();
-            assert!(result.is_null(), "{expr} {result}");
+            if expr == "this_object()" {
+                assert!(result.is_null(), "{expr} {result}");
+            } else {
+                assert!(result.is_array(), "{expr} {result}");
+            }
+            assert!(
+                p.index
+                    .run("textDocument/hover", p.params(&uri, "points"))
+                    .unwrap()
+                    .is_null()
+            );
         }
         let uri = p.open(
             "test.c",
             "object this_player(){return nil;} void f(){efun::this_player()->points();}",
         );
-        assert!(
-            !p.index
-                .run("textDocument/definition", p.params(&uri, "points"))
-                .unwrap()
-                .is_null()
-        );
+        let definite = p
+            .index
+            .run("textDocument/definition", p.params(&uri, "points"))
+            .unwrap();
+        assert!(definite["uri"].as_str().unwrap().ends_with("/living.c"));
     }
 
     #[test]

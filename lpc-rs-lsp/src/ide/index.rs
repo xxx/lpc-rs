@@ -1,5 +1,6 @@
+use super::receiver::Receiver;
 use super::syntax::{Link, Source, Span, Symbol, parse, parser};
-use crate::documents::Documents;
+use crate::documents::{Documents, Overlay};
 use lpc_rs_core::lpc_path::LibRoot;
 use lpc_rs_utils::config::Config;
 use parking_lot::RwLock;
@@ -18,6 +19,8 @@ use tree_sitter::Parser;
 pub(crate) type Files = HashMap<PathBuf, Arc<Source>>;
 
 pub struct Index {
+    pub(super) config: Arc<Config>,
+    pub(super) overlay: Arc<Overlay>,
     pub(super) analysis: super::analysis::Analysis,
     pub(super) receiver_types: HashMap<String, PathBuf>,
     pub files: Arc<RwLock<Files>>,
@@ -55,7 +58,7 @@ pub(super) fn object(mut path: PathBuf) -> PathBuf {
 }
 
 impl Index {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: Arc<Config>) -> Self {
         let root = PathBuf::from(config.lib_dir.as_str());
         let root = root.canonicalize().unwrap_or(root);
         let resolve = |s: &str| root.join(s.trim_start_matches('/'));
@@ -75,6 +78,8 @@ impl Index {
         .flatten()
         .collect();
         Self {
+            config,
+            overlay: Default::default(),
             files: Default::default(),
             root,
             includes,
@@ -216,6 +221,7 @@ impl Index {
         } else if queue.is_empty() {
             return;
         }
+        self.overlay = Arc::new(Overlay::new(documents));
         self.analysis.clear();
         queue.extend(self.implicit.iter().cloned());
         self.load(queue);
@@ -265,19 +271,18 @@ impl Index {
         self.target(source, source.links.iter().find(|l| l.span.contains(&at))?)
     }
 
-    pub fn prepare_receiver(&mut self, path: &Path, word: &Span) -> Option<PathBuf> {
+    pub(super) fn prepare_receiver(&mut self, path: &Path, word: &Span) -> Option<Receiver> {
         let target = {
             let files = self.files.read();
             let source = files.get(path)?;
             self.receiver(&files, source, word)?
         };
-        if !self.files.read().contains_key(target.path()) {
-            self.load(vec![target.path().to_owned()]);
+        if let Some(path) = target.path()
+            && !self.files.read().contains_key(path)
+        {
+            self.load(vec![path.to_owned()]);
         }
-        match target {
-            super::receiver::Receiver::Known(_) => None,
-            super::receiver::Receiver::Hint(path) => Some(path),
-        }
+        Some(target)
     }
 
     fn methods<'a>(
@@ -290,7 +295,10 @@ impl Index {
             return vec![];
         };
         let mut methods = Vec::new();
-        let mut stack = vec![target.path().to_owned()];
+        let Some(path) = target.path() else {
+            return vec![];
+        };
+        let mut stack = vec![path.to_owned()];
         let mut names = HashSet::new();
         let mut seen = HashSet::new();
         while let Some(path) = stack.pop() {
@@ -301,17 +309,8 @@ impl Index {
                 continue;
             }
             methods.extend(
-                // Mudlibs may keep a native stub and an LPC implementation in separate branches.
-                file.symbols
-                    .iter()
-                    .filter(|s| !s.native)
-                    .chain(file.symbols.iter().filter(|s| s.native))
-                    .filter(|s| {
-                        s.kind == lsp_types::SymbolKind::FUNCTION
-                            && !s.prototype
-                            && names.insert(file.name(s))
-                            && s.public
-                    })
+                file.method_definitions()
+                    .filter(|s| names.insert(file.name(s)) && s.public)
                     .map(|s| (file.as_ref(), s)),
             );
             stack.extend(

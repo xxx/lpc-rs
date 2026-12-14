@@ -120,6 +120,16 @@ Send an empty object for `receiver_types` to clear it.
   Compiler checks supply expanded inherit paths and constant string receivers
   for open objects. Changing a buffer discards those results until the next
   successful check.
+- If the receiver of `ob->method()` is unknown, Go to Definition returns
+  indexed public implementations with the exact method name, one per source
+  file. An explicit object path that cannot be resolved gives no match.
+  Conditional definitions are checked with the compiler preprocessor,
+  including unsaved headers. A conditional candidate is omitted if the
+  server cannot confirm its branch is active.
+- Zed opens multiple matches together in a multibuffer. Use Open File on an
+  excerpt to jump into its source. A single match may open directly.
+  These are navigation choices only. Hover, completion, references and rename
+  still require a resolved binding or their usual receiver hints.
 - Rename works for locals, parameters and unambiguous functions and globals.
   A macro that may refer to a local binding prevents its rename. Function
   and global renames require a completed workspace scan. The server declines

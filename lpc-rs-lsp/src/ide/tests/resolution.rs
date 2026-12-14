@@ -17,7 +17,7 @@ fn includes() -> Project {
         .system_include_dirs(vec!["/sys"])
         .build()
         .unwrap();
-    p.index = Index::new(&config);
+    p.index = Index::new(config.into());
     p
 }
 
@@ -243,5 +243,194 @@ fn a_namespace_inside_a_string_or_block_comment_does_not_trigger_completion() {
             )
             .unwrap();
         assert_eq!(items, json!([]));
+    }
+}
+
+#[test]
+fn dynamic_go_to_definition_lists_exact_public_implementations_only() {
+    let mut p = indexed();
+    let caller = p.open(
+        "std/object.c",
+        "void recursive_rm(object ob){ob->move(ob->start());}\nvoid move(int dest){}",
+    );
+    let sibling = p.open(
+        "std/item.c",
+        "int move(int dest);\nint move(int dest){return dest;}",
+    );
+    let external = p.open("area/room.c", "int move(string who){return 0;}");
+    p.open("prefix.c", "void move_all(){}");
+    p.open("forward.c", "void move();");
+    p.open("private.c", "private void move(){}");
+    p.open("hidden.c", "protected void move(){}");
+    p.open("static.c", "static void move(){}");
+    p.open("variable.c", "int move;");
+    let mut at = p.params(&caller, "move(ob");
+    let choices = p.index.run("textDocument/definition", at.clone()).unwrap();
+    let locations: Vec<Location> = serde_json::from_value(choices).unwrap();
+    let uris: Vec<_> = locations.iter().map(|l| &l.uri).collect();
+    assert_eq!(uris, [&caller, &sibling, &external]);
+    assert_eq!(locations[1].range.start, Position::new(1, 4));
+    for method in [
+        "hover",
+        "references",
+        "documentHighlight",
+        "prepareRename",
+        "rename",
+    ] {
+        at["newName"] = json!("travel");
+        let answer = p
+            .index
+            .run(&format!("textDocument/{method}"), at.clone())
+            .unwrap();
+        assert!(answer.is_null(), "{method} returned {answer}");
+    }
+    let start = p.params(&caller, "start(");
+    assert!(
+        p.index
+            .run("textDocument/definition", start.clone())
+            .unwrap()
+            .is_null()
+    );
+    let provider = p.open("provider.c", "string start(){return \"/home\";}");
+    let found = p
+        .index
+        .run("textDocument/definition", start.clone())
+        .unwrap();
+    assert_eq!(found[0]["uri"], json!(provider));
+    p.open("provider.c", "string finish(){return \"/home\";}");
+    assert!(
+        p.index
+            .run("textDocument/definition", start)
+            .unwrap()
+            .is_null()
+    );
+}
+
+#[test]
+fn known_receivers_and_unqualified_calls_do_not_search_unrelated_objects() {
+    let mut p = indexed();
+    let target = p.open("target.c", "int score(){return 1;} private void hide(){}");
+    p.open(
+        "unrelated.c",
+        "int score(){return 2;} void hide(){} void elsewhere(){}",
+    );
+    let caller=p.open("caller.c",r#"void f(){"/target"->score(); "/target"->hide(); this_object()->elsewhere(); elsewhere();}"#);
+    let score = p
+        .index
+        .run("textDocument/definition", p.params(&caller, "score()"))
+        .unwrap();
+    assert_eq!(score["uri"], json!(target));
+    for marker in ["hide()", "elsewhere(); elsewhere", "elsewhere();}"] {
+        assert!(
+            p.index
+                .run("textDocument/definition", p.params(&caller, marker))
+                .unwrap()
+                .is_null(),
+            "{marker}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_lookup_avoids_duplicate_native_stubs_and_keeps_utf16_positions() {
+    let mut p = indexed();
+    let caller = p.open("caller.c", "void f(object ob){ob->count();}");
+    p.open(
+        "service.c",
+        "#ifdef CFUN\nint count() = \"count\";\n#else\n/*💖*/ int count(){return 1;}\n#endif\n",
+    );
+    let at = p.params(&caller, "count(");
+    let choices = p.index.run("textDocument/definition", at).unwrap();
+    let locations: Vec<Location> = serde_json::from_value(choices).unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].range.start, Position::new(3, 11));
+}
+
+#[test]
+fn disabled_methods_are_not_candidates_and_else_definitions_win() {
+    let mut p = indexed();
+    let caller = p.open(
+        "caller.c",
+        "void f(object ob){ob->inactive(); ob->choice(); ob->nested();}",
+    );
+    let provider = p.open(
+        "provider.c",
+        r#"#if 0
+int inactive(){return 0;}
+int choice(){return 0;}
+#else
+int choice(){return 1;}
+#if 1
+#if 0
+void nested(){}
+#elif 1
+void nested(){}
+#endif
+#endif
+#endif
+"#,
+    );
+    let inactive = p.params(&caller, "inactive()");
+    assert!(
+        p.index
+            .run("textDocument/definition", inactive)
+            .unwrap()
+            .is_null()
+    );
+    for (name, row) in [("choice()", 4), ("nested()", 9)] {
+        let at = p.params(&caller, name);
+        let choices = p.index.run("textDocument/definition", at).unwrap();
+        let locations: Vec<Location> = serde_json::from_value(choices).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri, provider);
+        assert_eq!(locations[0].range.start.line, row);
+    }
+}
+
+#[test]
+fn conditional_definitions_follow_unsaved_includes() {
+    let mut p = indexed();
+    fs::write(p.dir.path().join("features.h"), "#define ENABLED 0\n").unwrap();
+    p.open(
+        "provider.c",
+        "#include \"features.h\"\n#if ENABLED\nvoid play(){}\n#else\nvoid play(){}\n#endif\n",
+    );
+    let uri = p.open(
+        "caller.c",
+        "void f(object ob){ob->play(); \"/provider\"->play();}",
+    );
+    for (enabled, line) in [(1, 2), (0, 4)] {
+        p.open("features.h", &format!("#define ENABLED {enabled}\n"));
+        let dynamic = p
+            .index
+            .run("textDocument/definition", p.params(&uri, "play(); "))
+            .unwrap();
+        let direct = p
+            .index
+            .run("textDocument/definition", p.params(&uri, "play();}"))
+            .unwrap();
+        assert_eq!(dynamic[0]["range"]["start"]["line"], line, "{dynamic}");
+        assert_eq!(direct["range"]["start"]["line"], line, "{direct}");
+    }
+}
+
+#[test]
+fn missing_literal_receivers_never_offer_unrelated_methods_after_edits() {
+    let mut p = indexed();
+    let unrelated = p.open("unrelated.c", "void score(){}");
+    let text = r#"#define MISSING ("/missing")
+void f(object ob){"/missing"->score(); MISSING->score(); ob->score();}"#;
+    for suffix in ["", " "] {
+        let uri = p.open("caller.c", &format!("{text}{suffix}"));
+        for marker in ["score(); MISSING", "score(); ob"] {
+            let at = p.params(&uri, marker);
+            let location = p.index.run("textDocument/definition", at).unwrap();
+            assert!(location.is_null(), "{location}");
+        }
+        let dynamic = p
+            .index
+            .run("textDocument/definition", p.params(&uri, "score();}"))
+            .unwrap();
+        assert_eq!(dynamic[0]["uri"], json!(unrelated));
     }
 }

@@ -126,7 +126,8 @@ fn stdio_initialization_and_shutdown_reach_the_server() {
         &mut input,
         Request::new(3.into(), "textDocument/definition".into(), at).into(),
     );
-    assert_eq!(response(&messages, 3).response_result.unwrap(), Value::Null);
+    let choices = response(&messages, 3).response_result.unwrap();
+    assert_eq!(choices, json!([definition]));
     send(
         &mut input,
         Request::new(4.into(), "shutdown".into(), Value::Null).into(),
