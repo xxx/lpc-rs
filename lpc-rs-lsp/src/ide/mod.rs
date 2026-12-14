@@ -10,6 +10,7 @@ use crate::{
     efuns,
 };
 pub use index::Index;
+pub(crate) use index::include_candidates;
 use lpc_rs::compiler::lexer::{LexWrapper, Token};
 use lpc_rs_errors::span::HasSpan;
 use lsp_server::{ErrorCode, Request, Response};
@@ -733,7 +734,8 @@ int go() { return parent::value() + (ROOT + "other")->value(); }
             generation: 1,
             documents: p.docs.clone(),
         };
-        let (reports, analysis) = check_with_analysis(&job, config.into()).await;
+        let (reports, analysis) =
+            check_with_analysis(&job, config.into(), Default::default()).await;
         assert!(reports[&uri].is_empty(), "{reports:?}");
         p.index.apply_analysis(analysis);
         let target = p

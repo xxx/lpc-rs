@@ -83,7 +83,15 @@ Send an empty object for `receiver_types` to clear it.
 
 ## Behavior
 
-- Opening or saving a file checks all open `.c` objects in the configured mudlib.
+- Opening or saving a file checks open `.c` objects in the configured mudlib.
+  A `.c` file included as source is checked through each active parent, so it
+  sees the macros and declarations in scope at the include site. The compiler
+  confirms actual includes before skipping a standalone check. Inheritance
+  and disabled directives leave standalone checks intact.
+- The configured simul-efun object is considered even when closed. Other closed
+  parents are discovered by the workspace scan. The server refreshes the
+  diagnostics when the scan finds possible parents. Until then a standalone
+  check can briefly report missing context.
 - Checks read an immutable snapshot of open buffers, including unsaved headers
   and inherited objects, falling back to disk for other files.
 - Errors and warnings appear at their source locations, including included and

@@ -26,6 +26,7 @@ use crate::{
 struct State {
     documents: Documents,
     generation: u64,
+    refresh_after_scan: bool,
     published: BTreeSet<Uri>,
     analysis: Option<crate::ide::analysis::Analysis>,
 }
@@ -33,6 +34,7 @@ struct State {
 impl State {
     fn invalidate_checks(&mut self) {
         self.generation += 1;
+        self.refresh_after_scan = false;
         self.analysis = None;
     }
 
@@ -64,7 +66,12 @@ impl State {
         if generation != self.generation {
             return vec![];
         }
-        let mut notifications = Vec::new();
+        let previous = std::mem::take(&mut self.published);
+        let mut notifications: Vec<_> = previous
+            .into_iter()
+            .filter(|uri| !reports.contains_key(uri))
+            .map(|uri| self.diagnostic_notification(uri, vec![]))
+            .collect();
         for (uri, diagnostics) in reports {
             self.published.insert(uri.clone());
             notifications.push(self.diagnostic_notification(uri, diagnostics));
@@ -135,6 +142,7 @@ impl State {
             _ => return Ok((vec![], None)),
         };
         let notifications = self.invalidate();
+        self.refresh_after_scan = schedule;
         let job = schedule.then(|| Check {
             generation: self.generation,
             documents: self.documents.clone(),
@@ -245,23 +253,52 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
     if let Some(options) = options {
         index.configure_receivers(&options);
     }
-    index.scan();
     let state = Arc::new(Mutex::new(State::default()));
     let (jobs, incoming) = flume::unbounded::<Check>();
+    let files = index.files.clone();
+    let scan_state = state.clone();
+    let scan_jobs = jobs.clone();
+    let scan_files = Arc::downgrade(&files);
+    index.scan(move || {
+        let Some(files) = scan_files.upgrade() else {
+            return;
+        };
+        let job = {
+            let state = scan_state.lock();
+            if !state.refresh_after_scan {
+                return;
+            }
+            Check {
+                generation: state.generation,
+                documents: state.documents.clone(),
+            }
+        };
+        if !crate::ide::include_candidates(&files.read(), &job.documents).is_empty() {
+            let _ = scan_jobs.send(job);
+        }
+    });
     let worker_state = state.clone();
     let sender = connection.sender.clone();
     let worker = runtime.spawn(async move {
         while let Ok(mut job) = incoming.recv_async().await {
             while let Ok(newer) = incoming.try_recv() {
-                job = newer;
+                // The scanner can finish an older snapshot after a newer editor event.
+                if newer.generation >= job.generation {
+                    job = newer;
+                }
             }
             if worker_state.lock().generation != job.generation {
                 continue;
             }
             let generation = job.generation;
             let config = config.clone();
+            let candidates = crate::ide::include_candidates(&files.read(), &job.documents);
             let (reports, analysis) =
-                match tokio::spawn(async move { check_with_analysis(&job, config).await }).await {
+                match tokio::spawn(
+                    async move { check_with_analysis(&job, config, candidates).await },
+                )
+                .await
+                {
                     Ok(reports) => reports,
                     Err(error) => {
                         eprintln!("lpc-rs-lsp: compiler check failed: {error}");

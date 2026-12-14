@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use codespan_reporting::diagnostic::{
     Diagnostic as CompilerDiagnostic, Label, LabelStyle, Severity,
@@ -26,15 +30,19 @@ pub struct Check {
 
 #[cfg(test)]
 async fn check(job: &Check, config: Arc<Config>) -> Reports {
-    check_with_analysis(job, config).await.0
+    let mut index = crate::ide::Index::new(&config);
+    index.sync(&job.documents);
+    let candidates = crate::ide::include_candidates(&index.files.read(), &job.documents);
+    check_with_analysis(job, config, candidates).await.0
 }
 
 pub async fn check_with_analysis(
     job: &Check,
     config: Arc<Config>,
+    candidates: BTreeSet<PathBuf>,
 ) -> (Reports, crate::ide::analysis::Analysis) {
     let mut analysis = crate::ide::analysis::Analysis::new();
-    let reports = run(job, config, &mut analysis).await;
+    let reports = run(job, config, &mut analysis, candidates).await;
     (reports, analysis)
 }
 
@@ -42,65 +50,70 @@ async fn run(
     job: &Check,
     config: Arc<Config>,
     analysis: &mut crate::ide::analysis::Analysis,
+    candidates: BTreeSet<PathBuf>,
 ) -> Reports {
     let sources = DiagnosticSources::scoped();
     let overlay = Arc::new(Overlay::new(&job.documents));
     let mut builder = CompilerBuilder::default();
     builder
         .config(config.clone())
-        .source_reader(Some(overlay))
+        .source_reader(Some(overlay.clone()))
         .diagnostic_sources(sources.clone());
     let mut reports = Reports::new();
-    let mut roots: Vec<_> = job
-        .documents
-        .iter()
-        .filter(|(_, document)| document.path.extension().is_some_and(|ext| ext == "c"))
-        .collect();
-    roots.sort_by_key(|(uri, _)| *uri);
-    if roots.is_empty() {
+    for (uri, document) in &job.documents {
+        if crate::owners::is_object(&document.path) {
+            reports.entry(uri.clone()).or_default();
+        }
+    }
+    let Some(first) = reports.keys().next().cloned() else {
         return reports;
-    }
-    for (uri, _) in &roots {
-        reports.entry((*uri).clone()).or_default();
-    }
-
+    };
     let compiler = match builder.build() {
         Ok(compiler) => compiler,
         Err(error) => {
-            record(&mut reports, &error, roots[0].0, &sources.read(), &config);
+            record(&mut reports, &error, &first, &sources.read(), &config);
             return reports;
         }
     };
+    let mut roots =
+        crate::owners::roots(&job.documents, &config, &compiler, &overlay, candidates).await;
     let sefun_path = config
         .simul_efun_source()
         .map(|path| config.paths().source(&path).server().to_owned());
     if let Some(path) = &sefun_path
-        && roots.iter().any(|(_, document)| document.path != *path)
+        && roots.keys().any(|root| root != path)
     {
         match compiler.compile_file(LpcPath::new_server(path)).await {
             Ok(compiled) => {
                 for group in &compiled.warnings {
                     for warning in &group.warnings {
-                        record(&mut reports, warning, roots[0].0, &sources.read(), &config);
+                        record(&mut reports, warning, &first, &sources.read(), &config);
                     }
                 }
                 builder.simul_efuns(Some(Arc::new(compiled.program)));
+                // A closed simul-efun parent has already checked its fragments.
+                if roots
+                    .get(path)
+                    .is_some_and(|(uri, _)| !job.documents.contains_key(uri))
+                {
+                    roots.remove(path);
+                }
             }
             Err(error) => {
-                let uri = file_uri(path).unwrap_or_else(|| roots[0].0.clone());
+                let uri = file_uri(path).unwrap_or_else(|| first.clone());
                 record(&mut reports, &error, &uri, &sources.read(), &config);
                 return reports;
             }
         }
     }
 
-    for (uri, document) in roots {
-        let path = LpcPath::new_server(&document.path);
+    for (root, (uri, text)) in &roots {
+        let path = LpcPath::new_server(root);
         if let Err(error) = config.validate_in_game_path(&path, None) {
             record(&mut reports, &error, uri, &sources.read(), &config);
             continue;
         }
-        let compiler = if sefun_path.as_ref() == Some(&document.path) {
+        let compiler = if sefun_path.as_ref() == Some(root) {
             builder.clone().simul_efuns(None).build()
         } else {
             builder.build()
@@ -112,20 +125,37 @@ async fn run(
                 continue;
             }
         };
-        match compiler.analyze_string(path, &*document.text).await {
+        let mut contextual = Reports::new();
+        let output = if job.documents.contains_key(uri) {
+            &mut reports
+        } else {
+            &mut contextual
+        };
+        match compiler.analyze_string(path, text.as_ref()).await {
             Ok((mut program, context)) => {
                 let resolved = crate::ide::analysis::collect(&mut program, &context).await;
-                analysis.insert(document.path.clone(), resolved);
+                analysis.insert(root.clone(), resolved);
                 for error in context.diagnostics.errors().iter().chain(
                     context
                         .inherited_warnings
                         .iter()
                         .flat_map(|group| &group.warnings),
                 ) {
-                    record(&mut reports, error, uri, &sources.read(), &config);
+                    record(output, error, uri, &sources.read(), &config);
                 }
             }
-            Err(error) => record(&mut reports, &error, uri, &sources.read(), &config),
+            Err(error) => record(output, &error, uri, &sources.read(), &config),
+        }
+        // Closed parents provide context without adding unrelated project diagnostics.
+        for (target, diagnostics) in contextual {
+            if job.documents.contains_key(&target) {
+                let existing = reports.entry(target).or_default();
+                for diagnostic in diagnostics {
+                    if !existing.contains(&diagnostic) {
+                        existing.push(diagnostic);
+                    }
+                }
+            }
         }
     }
     reports
@@ -372,5 +402,252 @@ mod tests {
             "{reports:?}"
         );
         assert!(!dir.path().join("executed").exists());
+    }
+
+    #[tokio::test]
+    async fn simulated_efun_fragments_use_their_closed_parent_and_keep_real_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("files.h"),
+            "#define REGISTRY \"/registry\"\n#define DAEMON \"/daemon\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("simul.c"),
+            "#include \"files.h\"\n#include \"helpers.c\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("helpers.c"), "int stale = ;").unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .simul_efun_file("/simul")
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        let helper = open(
+            &mut job,
+            dir.path().join("helpers.c"),
+            "mixed lookup(){return REGISTRY->get(DAEMON);}\n",
+        );
+        let reports = check(&job, config.clone()).await;
+        assert!(reports[&helper].is_empty(), "{reports:?}");
+        let other = open(
+            &mut job,
+            dir.path().join("other.c"),
+            "mixed run(){return lookup();}\n",
+        );
+        let reports = check(&job, config.clone()).await;
+        assert!(
+            reports[&helper].is_empty() && reports[&other].is_empty(),
+            "{reports:?}"
+        );
+        job.documents.remove(&other);
+        job.documents.get_mut(&helper).unwrap().text =
+            "mixed lookup(){\n return REGISTRY->get(UNDEFINED_NAME);\n}".into();
+        let reports = check(&job, config).await;
+        let actual = reports[&helper]
+            .iter()
+            .find(|d| d.message.contains("undefined variable `UNDEFINED_NAME`"))
+            .unwrap();
+        assert_eq!(actual.range.start, Position::new(1, 22));
+        assert!(
+            !reports[&helper]
+                .iter()
+                .any(|d| d.message.contains("undefined variable `REGISTRY`"))
+        );
+    }
+
+    #[tokio::test]
+    async fn inactive_includes_and_inheritance_do_not_suppress_standalone_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        let fragment = open(
+            &mut job,
+            dir.path().join("part.c"),
+            "int read_value(){return MISSING;}\n",
+        );
+        let parent = open(
+            &mut job,
+            dir.path().join("main.c"),
+            "#define MISSING 1\n#if 0\n#include \"part.c\"\n#endif\nint main(){return 1;}\n",
+        );
+        let reports = check(&job, config.clone()).await;
+        assert!(
+            reports[&fragment]
+                .iter()
+                .any(|d| d.message.contains("MISSING"))
+        );
+        job.documents.get_mut(&parent).unwrap().text =
+            "#define MISSING 1\n#include \"part.c\"\n".into();
+        let reports = check(&job, config.clone()).await;
+        assert!(
+            reports[&fragment].is_empty() && reports[&parent].is_empty(),
+            "{reports:?}"
+        );
+        job.documents.get_mut(&parent).unwrap().text = "inherit \"/part\";\n".into();
+        let reports = check(&job, config).await;
+        assert!(
+            reports[&fragment]
+                .iter()
+                .any(|d| d.message.contains("MISSING"))
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_nested_parents_are_discovered_and_share_unsaved_header_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        let fragment = open(
+            &mut job,
+            dir.path().join("part.c"),
+            "int get(){return FROM_OWNER + HEADER_VALUE;}\n",
+        );
+        open(
+            &mut job,
+            dir.path().join("defs.h"),
+            "#define HEADER_VALUE 3\n#include \"part.c\"\n",
+        );
+        std::fs::write(dir.path().join("wrapper.c"), "#include \"defs.h\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("parent.c"),
+            "#define FROM_OWNER 4\n#include \"wrapper.c\"\n",
+        )
+        .unwrap();
+        let mut index = crate::ide::Index::new(&config);
+        index.sync(&job.documents);
+        let (done, finished) = flume::bounded(1);
+        index.scan(move || done.send(()).unwrap());
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let candidates = crate::ide::include_candidates(&index.files.read(), &job.documents);
+        assert!(candidates.contains(&dir.path().join("parent.c")));
+        let (reports, analysis) = check_with_analysis(&job, config, candidates).await;
+        assert!(reports[&fragment].is_empty(), "{reports:?}");
+        assert_eq!(analysis.len(), 1);
+        assert!(analysis.contains_key(&dir.path().join("parent.c")));
+    }
+
+    #[tokio::test]
+    async fn multiple_active_contexts_preserve_distinct_diagnostics_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        let part = open(
+            &mut job,
+            dir.path().join("shared.c"),
+            "int value(){return LOCAL + UNKNOWN;}\n",
+        );
+        for parent in ["first.c", "second.c"] {
+            open(
+                &mut job,
+                dir.path().join(parent),
+                "#define LOCAL 1\n#include \"shared.c\"\n",
+            );
+        }
+        let reports = check(&job, config).await;
+        let errors: Vec<_> = reports[&part]
+            .iter()
+            .filter(|d| d.message.contains("undefined variable"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{reports:?}");
+        assert!(errors[0].message.contains("UNKNOWN"));
+    }
+
+    #[tokio::test]
+    async fn a_closed_parent_only_publishes_diagnostics_in_the_open_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        let part = open(
+            &mut job,
+            dir.path().join("part.c"),
+            "int result(){return KNOWN + OOPS;}\n",
+        );
+        let path = dir.path().join("owner.c");
+        std::fs::write(
+            &path,
+            "#define KNOWN 1\n#include \"part.c\"\nint unrelated(){return ANOTHER;}\n",
+        )
+        .unwrap();
+        let (reports, _) = check_with_analysis(&job, config, BTreeSet::from([path])).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            reports[&part].iter().any(|d| d.message.contains("OOPS")),
+            "{reports:?}"
+        );
+        assert!(!reports[&part].iter().any(|d| d.message.contains("KNOWN")));
+    }
+
+    #[tokio::test]
+    async fn include_cycles_still_report_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            ConfigBuilder::default()
+                .lib_dir(dir.path().to_string_lossy())
+                .build()
+                .unwrap(),
+        );
+        let mut job = Check {
+            generation: 1,
+            documents: Documents::new(),
+        };
+        open(
+            &mut job,
+            dir.path().join("first.c"),
+            "#include \"second.c\"\n",
+        );
+        open(
+            &mut job,
+            dir.path().join("second.c"),
+            "#include \"first.c\"\n",
+        );
+        let reports = check(&job, config).await;
+        assert!(
+            reports
+                .values()
+                .flatten()
+                .any(|d| d.severity == Some(DiagnosticSeverity::ERROR)),
+            "{reports:?}"
+        );
     }
 }

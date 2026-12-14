@@ -13,6 +13,7 @@ mod check;
 mod documents;
 mod efuns;
 mod ide;
+mod owners;
 mod server;
 
 #[derive(Debug, Parser)]

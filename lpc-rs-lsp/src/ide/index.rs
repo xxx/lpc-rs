@@ -3,7 +3,7 @@ use crate::documents::Documents;
 use lpc_rs_utils::config::Config;
 use parking_lot::RwLock;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -13,7 +13,7 @@ use std::{
 };
 use tree_sitter::Parser;
 
-pub(super) type Files = HashMap<PathBuf, Arc<Source>>;
+pub(crate) type Files = HashMap<PathBuf, Arc<Source>>;
 
 pub struct Index {
     pub(super) analysis: super::analysis::Analysis,
@@ -80,7 +80,7 @@ impl Index {
         }
     }
 
-    pub fn scan(&self) {
+    pub fn scan(&self, on_complete: impl FnOnce() + Send + 'static) {
         if self.root.parent().is_none() || self.root.as_os_str().is_empty() {
             return;
         }
@@ -121,6 +121,7 @@ impl Index {
                 }
             }
             scanned.store(true, Ordering::Release);
+            on_complete();
         });
     }
 
@@ -390,5 +391,40 @@ impl Index {
             }
         }
         visible
+    }
+}
+
+/// Walk backwards through textual includes, including intermediate headers.
+/// Matching basenames gives a superset that the compiler narrows to actual reads.
+pub(crate) fn include_candidates(files: &Files, documents: &Documents) -> BTreeSet<PathBuf> {
+    let mut names: HashSet<_> = documents
+        .values()
+        .filter(|doc| crate::owners::is_object(&doc.path))
+        .filter_map(|doc| doc.path.file_name().map(ToOwned::to_owned))
+        .collect();
+    let mut result = BTreeSet::new();
+    if names.is_empty() {
+        return result;
+    }
+    loop {
+        let previous = names.len();
+        for source in files.values() {
+            if source.links.iter().any(|link| {
+                !link.inherit
+                    && Path::new(&link.path)
+                        .file_name()
+                        .is_some_and(|name| names.contains(name))
+            }) {
+                if let Some(name) = source.path.file_name() {
+                    names.insert(name.to_owned());
+                }
+                if crate::owners::is_object(&source.path) {
+                    result.insert(source.path.clone());
+                }
+            }
+        }
+        if previous == names.len() {
+            return result;
+        }
     }
 }

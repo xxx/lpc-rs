@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,11 +31,21 @@ pub fn file_uri(path: &Path) -> Option<Uri> {
 #[derive(Debug)]
 pub struct Overlay {
     files: HashMap<PathBuf, Arc<str>>,
+    recording: parking_lot::Mutex<Option<HashSet<PathBuf>>>,
 }
 
 impl Overlay {
+    pub fn start_recording(&self) {
+        *self.recording.lock() = Some(HashSet::new());
+    }
+
+    pub fn finish_recording(&self) -> HashSet<PathBuf> {
+        self.recording.lock().take().unwrap_or_default()
+    }
+
     pub fn new(documents: &Documents) -> Self {
         Self {
+            recording: Default::default(),
             files: documents
                 .values()
                 .map(|doc| (doc.path.clone(), doc.text.clone()))
@@ -47,10 +57,14 @@ impl Overlay {
 #[async_trait]
 impl SourceReader for Overlay {
     async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        match self.files.get(path) {
-            Some(text) => Ok(text.as_bytes().to_vec()),
-            None => DiskSourceReader.read(path).await,
+        let bytes = match self.files.get(path) {
+            Some(text) => text.as_bytes().to_vec(),
+            None => DiskSourceReader.read(path).await?,
+        };
+        if let Some(paths) = self.recording.lock().as_mut() {
+            paths.insert(path.to_owned());
         }
+        Ok(bytes)
     }
 
     async fn kind(&self, path: &Path) -> io::Result<SourceKind> {
