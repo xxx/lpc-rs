@@ -16,7 +16,8 @@ use tree_sitter::Parser;
 pub(super) type Files = HashMap<PathBuf, Arc<Source>>;
 
 pub struct Index {
-    analysis: super::analysis::Analysis,
+    pub(super) analysis: super::analysis::Analysis,
+    pub(super) receiver_types: HashMap<String, PathBuf>,
     pub files: Arc<RwLock<Files>>,
     pub root: PathBuf,
     includes: Vec<PathBuf>,
@@ -39,7 +40,7 @@ fn read(path: &Path, parser: &mut Parser) -> Option<Arc<Source>> {
     Some(Arc::new(Source::new(path.to_owned(), text, &tree)))
 }
 
-fn object(mut path: PathBuf) -> PathBuf {
+pub(super) fn object(mut path: PathBuf) -> PathBuf {
     if path.extension().is_none_or(|s| s != "c") {
         let mut name = path.into_os_string();
         name.push(".c");
@@ -75,6 +76,7 @@ impl Index {
             scanned: Default::default(),
             parser: parser(),
             analysis: Default::default(),
+            receiver_types: Default::default(),
         }
     }
 
@@ -216,7 +218,7 @@ impl Index {
         self.load(queue);
     }
 
-    fn load(&mut self, mut queue: Vec<PathBuf>) {
+    pub(super) fn load(&mut self, mut queue: Vec<PathBuf>) {
         let mut seen = HashSet::new();
         while let Some(path) = queue.pop() {
             if seen.len() >= 512 {
@@ -246,94 +248,19 @@ impl Index {
         self.target(source, source.links.iter().find(|l| l.span.contains(&at))?)
     }
 
-    pub fn prepare_receiver(&mut self, path: &Path, word: &Span) {
+    pub fn prepare_receiver(&mut self, path: &Path, word: &Span) -> Option<PathBuf> {
         let target = {
             let files = self.files.read();
-            let Some(source) = files.get(path) else {
-                return;
-            };
-            self.receiver_path(&files, source, word)
-                .filter(|p| !files.contains_key(p))
+            let source = files.get(path)?;
+            self.receiver(&files, source, word)?
         };
-        if let Some(target) = target {
-            self.load(vec![target]);
+        if !self.files.read().contains_key(target.path()) {
+            self.load(vec![target.path().to_owned()]);
         }
-    }
-
-    fn receiver_path(&self, files: &Files, source: &Source, word: &Span) -> Option<PathBuf> {
-        let receiver = if let Some(member) = source.members.get(&word.start) {
-            if let Some((name, path)) = self
-                .analysis
-                .get(&source.path)
-                .and_then(|a| a.receivers.get(&member.end))
-                && name == &source.text[word.clone()]
-            {
-                return Some(path.clone());
-            }
-            &source.text[member.receiver.clone()]
-        } else {
-            let before = source.text[..word.start]
-                .trim_end()
-                .strip_suffix("->")?
-                .trim_end();
-            if before.ends_with("this_object()") {
-                return Some(source.path.clone());
-            }
-            if let Some(prefix) = before.strip_suffix('"') {
-                &before[prefix.rfind('"')?..]
-            } else {
-                before
-                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .next()?
-            }
-        };
-        let mut expression = receiver.trim();
-        let mut visible = None;
-        for _ in 0..12 {
-            if expression == "this_object()" {
-                return Some(source.path.clone());
-            }
-            if let Some(inner) = expression
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                expression = inner.trim();
-                continue;
-            }
-            if let Some(literal) = expression
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-            {
-                if !literal.starts_with('/') || literal.contains(['"', '\\']) {
-                    return None;
-                }
-                let path = object(self.root.join(literal.trim_start_matches('/')));
-                let canonical = path
-                    .canonicalize()
-                    .ok()
-                    .or_else(|| self.open.contains_key(&path).then_some(path))?;
-                return canonical.starts_with(&self.root).then_some(canonical);
-            }
-            if expression.is_empty() || !expression.chars().all(|c| c.is_alphanumeric() || c == '_')
-            {
-                return None;
-            }
-            let candidates = visible.get_or_insert_with(|| self.visible(files, source, &(0..0)));
-            let mut macros = candidates.iter().filter(|(f, s)| {
-                s.kind == lsp_types::SymbolKind::CONSTANT && f.name(s) == expression
-            });
-            let (_, symbol) = macros.next()?;
-            if macros.next().is_some() {
-                return None;
-            }
-            expression = symbol
-                .detail
-                .strip_prefix("#define ")?
-                .strip_prefix(expression)?
-                .strip_prefix(' ')?
-                .trim();
+        match target {
+            super::receiver::Receiver::Known(_) => None,
+            super::receiver::Receiver::Hint(path) => Some(path),
         }
-        None
     }
 
     fn methods<'a>(
@@ -342,11 +269,11 @@ impl Index {
         source: &Source,
         word: &Span,
     ) -> Vec<(&'a Source, &'a Symbol)> {
-        let Some(target) = self.receiver_path(files, source, word) else {
+        let Some(target) = self.receiver(files, source, word) else {
             return vec![];
         };
         let mut methods = Vec::new();
-        let mut stack = vec![target];
+        let mut stack = vec![target.path().to_owned()];
         let mut names = HashSet::new();
         let mut seen = HashSet::new();
         while let Some(path) = stack.pop() {
@@ -357,8 +284,11 @@ impl Index {
                 continue;
             }
             methods.extend(
+                // Mudlibs may keep a native stub and an LPC implementation in separate branches.
                 file.symbols
                     .iter()
+                    .filter(|s| !s.native)
+                    .chain(file.symbols.iter().filter(|s| s.native))
                     .filter(|s| {
                         s.kind == lsp_types::SymbolKind::FUNCTION
                             && !s.prototype

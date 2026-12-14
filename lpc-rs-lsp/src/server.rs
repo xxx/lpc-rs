@@ -219,9 +219,9 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
     let initialized: Result<_> = (|| {
         let params: InitializeParams = serde_json::from_value(params)?;
         let config = runtime.block_on(configuration(args, &params))?;
-        Ok(config)
+        Ok((config, params.initialization_options))
     })();
-    let config = match initialized {
+    let (config, options) = match initialized {
         Ok(config) => config,
         Err(error) => {
             connection.sender.send(
@@ -242,6 +242,9 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
     )?;
 
     let mut index = Index::new(&config);
+    if let Some(options) = options {
+        index.configure_receivers(&options);
+    }
     index.scan();
     let state = Arc::new(Mutex::new(State::default()));
     let (jobs, incoming) = flume::unbounded::<Check>();
@@ -310,6 +313,11 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
                     bail!("exit received before shutdown");
                 }
                 return Ok(());
+            }
+            Message::Notification(notification)
+                if !shutdown && notification.method == "workspace/didChangeConfiguration" =>
+            {
+                index.configure_receivers(&notification.params["settings"]);
             }
             Message::Notification(notification) if !shutdown => {
                 let mut state = state.lock();

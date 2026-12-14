@@ -49,6 +49,7 @@ fn response(messages: &Receiver<io::Result<Message>>, id: i32) -> Response {
 #[test]
 fn stdio_initialization_and_shutdown_reach_the_server() {
     let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("living.c"), "int score(){return 1;}").unwrap();
     let log = directory.path().join("server.log");
     let child = Command::new(env!("CARGO_BIN_EXE_lpc-rs-lsp"))
         .arg("--lib-dir")
@@ -83,7 +84,7 @@ fn stdio_initialization_and_shutdown_reach_the_server() {
     }));
     send(
         &mut input,
-        Request::new(1.into(), "initialize".into(), json!({ "capabilities": {} })).into(),
+        Request::new(1.into(), "initialize".into(), json!({ "capabilities": {}, "initializationOptions":{"receiver_types":{"this_player":"/living"}} })).into(),
     );
     let initialized = response(&messages, 1).response_result.unwrap();
     assert_eq!(initialized["capabilities"]["positionEncoding"], "utf-16");
@@ -92,11 +93,45 @@ fn stdio_initialization_and_shutdown_reach_the_server() {
         &mut input,
         Notification::new("initialized".into(), json!({})).into(),
     );
+    let uri = url::Url::from_file_path(directory.path().join("client.c")).unwrap();
+    let text = "int f(){return this_player()->score();}";
     send(
         &mut input,
-        Request::new(2.into(), "shutdown".into(), Value::Null).into(),
+        Notification::new(
+            "textDocument/didOpen".into(),
+            json!({
+                "textDocument":{"uri":uri.as_str(),"languageId":"lpc","version":1,"text":text}
+            }),
+        )
+        .into(),
     );
-    assert_eq!(response(&messages, 2).response_result.unwrap(), Value::Null);
+    let at = json!({"textDocument":{"uri":uri.as_str()},"position":{"line":0,"character":text.find("score").unwrap()}});
+    send(
+        &mut input,
+        Request::new(2.into(), "textDocument/definition".into(), at.clone()).into(),
+    );
+    let definition = response(&messages, 2).response_result.unwrap();
+    assert!(definition["uri"].as_str().unwrap().ends_with("/living.c"));
+    send(
+        &mut input,
+        Notification::new(
+            "workspace/didChangeConfiguration".into(),
+            json!({
+                "settings":{"receiver_types":{}}
+            }),
+        )
+        .into(),
+    );
+    send(
+        &mut input,
+        Request::new(3.into(), "textDocument/definition".into(), at).into(),
+    );
+    assert_eq!(response(&messages, 3).response_result.unwrap(), Value::Null);
+    send(
+        &mut input,
+        Request::new(4.into(), "shutdown".into(), Value::Null).into(),
+    );
+    assert_eq!(response(&messages, 4).response_result.unwrap(), Value::Null);
     send(
         &mut input,
         Notification::new("exit".into(), Value::Null).into(),

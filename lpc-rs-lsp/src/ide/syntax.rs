@@ -18,6 +18,7 @@ pub struct Symbol {
     pub private: bool,
     pub public: bool,
     pub prototype: bool,
+    pub native: bool,
 }
 
 impl Symbol {
@@ -239,6 +240,7 @@ impl Source {
                 scope: visibility.clone(),
                 private: visibility_flag == Visibility::Private,
                 public: visibility_flag == Visibility::Public,
+                native: kind == SymbolKind::FUNCTION && body.is_some_and(|b| b.kind() == "="),
                 prototype: kind == SymbolKind::FUNCTION && body.is_some_and(|b| b.kind() == ";"),
             });
         }

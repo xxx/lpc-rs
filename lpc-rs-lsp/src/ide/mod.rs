@@ -1,6 +1,7 @@
 pub(crate) mod analysis;
 mod format;
 mod index;
+mod receiver;
 mod rename;
 mod syntax;
 
@@ -263,7 +264,7 @@ impl Index {
                 _ => Value::Null,
             });
         };
-        self.prepare_receiver(&source.path, &word);
+        let hint = self.prepare_receiver(&source.path, &word);
         let files = self.files.read();
         let visible = self.visible(&files, source, &word);
         if method == "textDocument/completion" {
@@ -282,11 +283,26 @@ impl Index {
             "textDocument/definition" => Ok(json!(owner.location(symbol.name.clone()))),
             "textDocument/hover" => {
                 let path = owner.path.strip_prefix(&self.root).unwrap_or(&owner.path);
+                let mut value = format!("~~~lpc\n{}\n~~~\n\n`{}`", symbol.detail, path.display());
+                if let Some(path) = hint {
+                    let relative = path.strip_prefix(&self.root).unwrap_or(&path);
+                    value.push_str(&format!(
+                        "\n\nUsing the configured receiver hint `/{}`.",
+                        relative.display()
+                    ));
+                }
                 Ok(
-                    json!({"range":range(&source.text,word),"contents":{"kind":"markdown","value":format!("~~~lpc\n{}\n~~~\n\n`{}`",symbol.detail,path.display())}}),
+                    json!({"range":range(&source.text,word),"contents":{"kind":"markdown","value":value}}),
                 )
             }
             "textDocument/prepareRename" | "textDocument/rename" => {
+                if hint.is_some() {
+                    return if method == "textDocument/prepareRename" {
+                        Ok(Value::Null)
+                    } else {
+                        Err("A configured receiver hint cannot establish a rename target".into())
+                    };
+                }
                 if symbol.scope.is_none() {
                     if method == "textDocument/prepareRename" {
                         return Ok(if self.renameable(target) {
@@ -849,5 +865,175 @@ int f(){return this_object()->test_method();}"#,
         at["context"] = json!({"includeDeclaration":true});
         let refs = p.index.run("textDocument/references", at).unwrap();
         assert_eq!(refs.as_array().unwrap().len(), 3, "{refs}");
+    }
+
+    #[test]
+    fn hints_follow_inheritance_and_keep_guesses_out_of_rename() {
+        let mut p = Project::new();
+        let path = p.dir.path().join("base.c");
+        fs::write(
+            &path,
+            "int points(int bonus){return bonus;} protected void hidden(){}",
+        )
+        .unwrap();
+        fs::write(
+            p.dir.path().join("living.c"),
+            "inherit \"/base\"; void talk(){}",
+        )
+        .unwrap();
+        let client = p.open("client.c", "void f(){ this_player()->points(5); }");
+        let mut at = p.params(&client, "points");
+        assert!(
+            p.index
+                .run("textDocument/definition", at.clone())
+                .unwrap()
+                .is_null()
+        );
+        p.index
+            .configure_receivers(&json!({"receiver_types":{"this_player":"/living"}}));
+        let definition = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert_eq!(definition["uri"], json!(file_uri(&path)));
+        let hover = p.index.run("textDocument/hover", at.clone()).unwrap();
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("receiver hint `/living.c`")
+        );
+        let signature = p
+            .index
+            .run("textDocument/signatureHelp", p.params(&client, "5)"))
+            .unwrap();
+        assert_eq!(
+            signature["signatures"][0]["parameters"][0]["label"],
+            "int bonus"
+        );
+        let refs = p.index.run("textDocument/references", at.clone()).unwrap();
+        assert_eq!(refs[0]["uri"], json!(client));
+        p.index
+            .scanned
+            .store(true, std::sync::atomic::Ordering::Release);
+        at["newName"] = json!("score");
+        assert!(
+            p.index
+                .run("textDocument/prepareRename", at.clone())
+                .unwrap()
+                .is_null()
+        );
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        let base = p.open("base.c", &fs::read_to_string(&path).unwrap());
+        let mut declaration = p.params(&base, "points");
+        declaration["newName"] = json!("score");
+        assert!(
+            p.index
+                .run("textDocument/rename", declaration)
+                .unwrap_err()
+                .contains("receiver hint")
+        );
+        p.index.configure_receivers(&json!({"receiver_types":{}}));
+        assert!(
+            p.index
+                .run("textDocument/definition", at)
+                .unwrap()
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn complete_after_arrow_handles_aliases_nested_calls_and_partial_names() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("player.c"),
+            "void play(){} private void hidden(){}",
+        )
+        .unwrap();
+        fs::write(
+            p.dir.path().join("container.c"),
+            "int capacity(){return 1;}",
+        )
+        .unwrap();
+        p.index.configure_receivers(&json!({"receiver_types":{
+            "this_player":"/player", "this_interactive":"/player.c","environment":"/container"
+        }}));
+        for (receiver, expected) in [
+            ("this_player()->", "play"),
+            ("this_player ( )->pl", "play"),
+            ("TP->", "play"),
+            ("TI->pl", "play"),
+            ("efun::this_player()->", "play"),
+            ("environment(this_player())->", "capacity"),
+            ("ENV(TP)->ca", "capacity"),
+            ("environment(foo(\")\"))->", "capacity"),
+        ] {
+            let text = format!(
+                "#define TP this_player()\n#define TI (this_interactive())\n#define ENV environment\nvoid f(){{ {receiver}"
+            );
+            let uri = p.open("file.c", &text);
+            let at = json!({"textDocument":{"uri":uri},"position":position(&text,text.len())});
+            let result = p.index.run("textDocument/completion", at).unwrap();
+            let names: Vec<_> = result
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, [expected], "{receiver}");
+        }
+    }
+
+    #[test]
+    fn hints_ignore_missing_and_escaping_paths_and_do_not_override_local_calls() {
+        let mut p = Project::new();
+        fs::write(p.dir.path().join("living.c"), "int points(){return 1;}").unwrap();
+        p.index.configure_receivers(&json!({"receiver_types":{
+            "this_player":"/living","other":"/../living","missing":"/nothing",
+            "bad name":"/living","relative":"living","bad":true,"this_object":"/living"
+        }}));
+        assert_eq!(p.index.receiver_types.len(), 1);
+        for expr in [
+            "this_player()",
+            "other->this_player()",
+            "parent::this_player()",
+            "this_player",
+            "unknown()",
+            "this_object()",
+        ] {
+            let text =
+                format!("object this_player(){{return nil;}} void f(){{ {expr}->points(); }}");
+            let uri = p.open("test.c", &text);
+            let result = p
+                .index
+                .run("textDocument/definition", p.params(&uri, "points"))
+                .unwrap();
+            assert!(result.is_null(), "{expr} {result}");
+        }
+        let uri = p.open(
+            "test.c",
+            "object this_player(){return nil;} void f(){efun::this_player()->points();}",
+        );
+        assert!(
+            !p.index
+                .run("textDocument/definition", p.params(&uri, "points"))
+                .unwrap()
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn prefer_an_lpc_implementation_over_a_conditional_native_stub() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("object.c"),
+            "#ifdef CFUN\nint count() = \"count\";\n#else\nint count(){return 1;}\n#endif\n",
+        )
+        .unwrap();
+        p.index
+            .configure_receivers(&json!({"receiver_types":{"this_player":"/object"}}));
+        let uri = p.open("child.c", "int f(){ return this_player()->count(); }");
+        let location = p
+            .index
+            .run("textDocument/definition", p.params(&uri, "count"))
+            .unwrap();
+        assert_eq!(location["range"]["start"]["line"], 3);
     }
 }

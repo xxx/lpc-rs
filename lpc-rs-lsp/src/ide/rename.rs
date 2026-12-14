@@ -71,6 +71,18 @@ impl Index {
                     file.path.display()
                 ));
             }
+            if file.words.iter().any(|word| {
+                &file.text[word.clone()] == old
+                    && matches!(
+                        self.receiver(files, file, word),
+                        Some(super::receiver::Receiver::Hint(_))
+                    )
+            }) {
+                return Err(format!(
+                    "A use of {old} in {} depends on a receiver hint",
+                    file.path.display()
+                ));
+            }
             let edits = self.occurrences(files, file, target, true);
             let candidates = file
                 .words

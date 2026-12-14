@@ -37,6 +37,13 @@ Install the zed-lpc extension, which registers the LPC language and the
   "languages": { "LPC": { "format_on_save": "off" } },
   "lsp": {
     "lpc-rs-lsp": {
+      "initialization_options": {
+        "receiver_types": {
+          "this_player": "/std/living",
+          "this_interactive": "/std/player_sec",
+          "environment": "/std/container"
+        }
+      },
       "binary": {
         "arguments": ["--lib-dir", "mud/lib", "--config", "dev.env"]
       }
@@ -49,6 +56,30 @@ Set `lsp.lpc-rs-lsp.binary.path` if the executable is outside the project's
 PATH. Open an object and check that Zed displays LPC. Run
 `editor: restart language server` after updating the executable. The example
 keeps formatting manual so saves preserve existing indentation.
+
+### Receiver hints
+
+An LPC `object` can implement different programs at runtime. The optional
+`receiver_types` map associates a function name with a likely return program
+for this mudlib. The example above uses Edge's paths. Each value names an
+existing file under `--lib-dir` using an absolute in-game path with optional
+`.c`. No programs are assumed by default. An invalid entry is ignored and
+logged on stderr.
+
+Hints supply public methods for completion after `->`, go to definition,
+hover, signature help and reference search. For example, `this_player()`
+and a macro defined as `#define TP this_player()` use the same hint.
+`environment(this_player())` uses the outer call's hint. An alias such as
+`#define ENV environment` works with `ENV(ob)` too. Literal path receivers
+and `this_object()` keep their usual meaning.
+
+Hover identifies the configured program. Hinted matches may include methods
+overridden at runtime. They cannot authorize a rename, and hints do not affect
+compilation, runtime type checks or whether an object can be absent.
+
+Editors can send `initializationOptions.receiver_types` on startup or replace
+the map with `workspace/didChangeConfiguration` under `settings.receiver_types`.
+Send an empty object for `receiver_types` to clear it.
 
 ## Behavior
 
@@ -94,8 +125,7 @@ inherited objects currently compile fully.
 Each server process uses one mudlib configuration. The compiler checks open
 `.c` objects on open and save, including their headers. The syntax index can
 differ from the compiler on conditional code, complex macros and multiple
-inheritance. A call through a runtime receiver such as `this_player()` has no
-known target. Computed strings, unindexed files and runtime references can
+inheritance. Runtime receivers without a hint can remain unresolved. Computed strings, unindexed files and runtime references can
 escape a rename. Renaming a persisted global does not migrate saved data.
 
 The server indexes UTF-8 `.c`, `.h` and `.lpc` files under the mudlib root in
