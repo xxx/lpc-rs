@@ -311,7 +311,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             vm.global_state.committed_global(&log, 0u16),
-            s("item:/npc;item:/player;")
+            s("item:/player;item:/npc;")
         );
     }
 

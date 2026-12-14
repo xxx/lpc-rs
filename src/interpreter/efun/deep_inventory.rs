@@ -3,7 +3,7 @@ use lpc_rs_errors::Result;
 use crate::interpreter::{efun, efun::efun_context::EfunContext, process::Process};
 
 /// `deep_inventory`, an efun for recursively returning the inventories of
-/// all objects contained by an object, depth-first in arrival order, each
+/// all objects contained by an object, depth-first in inventory order, each
 /// object once and never `ob` itself.
 pub async fn deep_inventory<const N: usize>(context: &mut EfunContext<'_, N>) -> Result<()> {
     efun::return_objects_of(context, |txn, object| {
@@ -141,7 +141,7 @@ mod tests {
                             destruct(find_object("/dead_leaf"));
                             destruct(find_object("/dead_sibling"));
                             return implode(map(deep_inventory("/room"), file_name), ",")
-                                == "/box,/leaf,/last";
+                                == "/last,/box,/leaf";
                         }
                     "# },
                 )

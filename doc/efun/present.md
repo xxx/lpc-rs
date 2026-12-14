@@ -7,7 +7,8 @@ Find an object by id, or check that a known object is nearby.
 
 With a string, return the first object whose `id(id)` apply answers true,
 searching the calling object's inventory and then its environment's
-inventory, in that order; with `env`, only `env`'s inventory. A trailing
+inventory, in that order. With `env`, only `env`'s inventory is searched.
+Each inventory follows [`all_inventory`](all_inventory.md) order. A trailing
 number picks a later match, counted across both places: `"sword 2"` is the
 second object answering `id("sword")`. An object that defines no `id()`
 never matches. Each `id()` runs as a call from the calling object, so

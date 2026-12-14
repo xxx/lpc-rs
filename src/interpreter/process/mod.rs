@@ -17,6 +17,7 @@ use std::{
     },
 };
 
+use itertools::Either;
 use lpc_rs_core::lpc_path::{LibRoot, LpcPath};
 
 use crate::{
@@ -274,7 +275,7 @@ impl Process {
         })
     }
 
-    /// The live inventory of `process` as seen through `txn`, in arrival order.
+    /// The live inventory of `process` as seen through `txn`, in the VM's inventory order.
     pub(crate) fn inventory_of(txn: &TxnHandle, process: &Arc<Process>) -> Vec<Arc<Process>> {
         Self::objects_in(txn, process.position.inventory.id)
     }
@@ -310,14 +311,25 @@ impl Process {
                 return Vec::new();
             };
 
-            members
-                .iter()
-                .filter_map(|item| match item {
-                    LpcRef::Object(weak) => weak.upgrade(),
-                    _ => None,
-                })
+            Self::inventory_members(&members, t.inventory_newest_first())
                 .filter(|object| object.is_live_in(t))
                 .collect()
+        })
+    }
+
+    /// Storage stays append-only on arrival so moves can keep using merge writes.
+    pub(crate) fn inventory_members(
+        members: &LpcArray,
+        newest_first: bool,
+    ) -> impl Iterator<Item = Arc<Process>> + '_ {
+        let items = if newest_first {
+            Either::Left(members.iter().rev())
+        } else {
+            Either::Right(members.iter())
+        };
+        items.filter_map(|item| match item {
+            LpcRef::Object(weak) => weak.upgrade(),
+            _ => None,
         })
     }
 
@@ -892,14 +904,14 @@ mod tests {
         Process::move_to(&writer, &second, &room).unwrap();
         assert_eq!(
             Process::inventory_of(&writer, &room),
-            [first.clone(), second.clone()]
+            [second.clone(), first.clone()]
         );
         committer
             .commit(writer.with(|t| t.take_changeset()))
             .unwrap();
 
         let reader = TxnHandle::new(Transaction::new(committer.snapshot_clone()));
-        assert_eq!(Process::inventory_of(&reader, &room), [first, second]);
+        assert_eq!(Process::inventory_of(&reader, &room), [second, first]);
         let mut unrelated = Transaction::new(committer.snapshot_clone());
         unrelated.write(VarId::new(), 42.into());
         committer.commit(unrelated.take_changeset()).unwrap();

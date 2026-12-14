@@ -158,6 +158,10 @@ impl Transaction {
         self.read_value(var_id).map(WorldValue::lpc_ref)
     }
 
+    pub(crate) fn inventory_newest_first(&self) -> bool {
+        self.snapshot.inventory_newest_first
+    }
+
     /// Changes that can invalidate arrival participants within this attempt.
     pub(crate) fn presence_revision(&self) -> u64 {
         self.presence_revision

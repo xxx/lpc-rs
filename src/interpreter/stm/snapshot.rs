@@ -45,6 +45,7 @@ impl ObjectChange {
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {
     pub(crate) null_mode: NullMode,
+    pub(crate) inventory_newest_first: bool,
     version: Version,
     // HAMT: O(1) structurally-shared clones, hash-probed lookups.
     state: HashMap<VarId, WorldValue>,
@@ -69,6 +70,7 @@ impl Snapshot {
             version,
             state,
             null_mode: Default::default(),
+            inventory_newest_first: true,
             objects,
             object_membership: VarId::new(),
         }
@@ -127,6 +129,7 @@ impl Snapshot {
             version,
             state,
             null_mode: self.null_mode,
+            inventory_newest_first: self.inventory_newest_first,
             objects,
             object_membership: self.object_membership,
         }

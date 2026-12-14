@@ -81,6 +81,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newest_first_applies_per_container_and_preserves_explicit_scopes() {
+        let vm = Vm::new(test_config());
+        permissive_master(&vm.global_state.object_space).await;
+        let room = vm
+            .initialize_process_from_code("/room.c", "")
+            .await
+            .unwrap()
+            .context
+            .process;
+        let mut members = Vec::new();
+        for (name, parent) in [
+            ("old", "room"),
+            ("bag", "room"),
+            ("first", "bag"),
+            ("last", "bag"),
+        ] {
+            members.push(
+                vm.initialize_process_from_code(
+                    format!("/{name}.c"),
+                    format!(
+                        r#"int id(string s) {{ return s == "item"; }}
+                           void create() {{ move_object("/{parent}"); }}"#
+                    ),
+                )
+                .await
+                .unwrap()
+                .context
+                .process,
+            );
+        }
+        assert_eq!(
+            vm.global_state.committed_inventory(&room),
+            [members[1].clone(), members[0].clone()]
+        );
+        let probe = vm
+            .initialize_process_from_code(
+                "/probe.c",
+                indoc! { r#"
+                    int create() {
+                        object room = find_object("/room");
+                        object old = find_object("/old");
+                        object bag = find_object("/bag");
+                        object found;
+                        return all_inventory(room)[0] == bag
+                            && implode(map(deep_inventory(room), file_name), ",")
+                                == "/bag,/last,/first,/old"
+                            && present("item", room) == bag
+                            && present("item 2", room) == old
+                            && parse_command("item", room, "%o", found) && found == bag
+                            && parse_command("item", ({ old, bag }), "%o", found) && found == old;
+                    }
+                "# },
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.result().unwrap(), LpcRef::from(1));
+    }
+
+    #[tokio::test]
     async fn all_inventory_by_path() {
         let ob = indoc! { r#"
             void create() {
@@ -122,9 +181,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destruction_omits_retained_members_immediately_and_after_commit_in_arrival_order() {
+    async fn oldest_first_omits_destroyed_members_immediately_and_after_commit() {
         for mode in [NullMode::Zero, NullMode::Distinct] {
-            let vm = Vm::new(test_config_builder!().null_mode(mode).build().unwrap());
+            let config = test_config_builder!()
+                .null_mode(mode)
+                .inventory_newest_first(false)
+                .build()
+                .unwrap();
+            let vm = Vm::new(config);
             permissive_master(&vm.global_state.object_space).await;
             vm.initialize_process_from_code("/room.c", "")
                 .await

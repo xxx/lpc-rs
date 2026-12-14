@@ -35,6 +35,10 @@ pub struct Config {
     #[builder(default)]
     pub call_out_preserve_player: bool,
 
+    /// Visit the newest arrival first in each inventory (default true).
+    #[builder(default = "true")]
+    pub inventory_newest_first: bool,
+
     #[builder(setter(into, strip_option), default = "None")]
     pub auto_include_file: Option<Ustr>,
 
@@ -352,6 +356,11 @@ impl ConfigBuilder {
                 &env,
                 "CALL_OUT_PRESERVE_PLAYER",
                 self.call_out_preserve_player.unwrap_or(false),
+            )?),
+            inventory_newest_first: Some(boolean_setting(
+                &env,
+                "INVENTORY_NEWEST_FIRST",
+                self.inventory_newest_first.unwrap_or(true),
             )?),
             null_mode: crate::tls::setting(&env, "NULL_MODE")
                 .map(|value| value.parse().map_err(|error| lpc_error!("{}", error)))
@@ -925,6 +934,26 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("CALL_OUT_PRESERVE_PLAYER"));
+    }
+
+    #[tokio::test]
+    async fn inventory_defaults_to_newest_first_and_allows_oldest_first() {
+        let defaults = ConfigBuilder::default().build().unwrap();
+        assert!(defaults.inventory_newest_first);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mud.env");
+        fs::write(
+            &path,
+            "INVENTORY_NEWEST_FIRST=true\nLPC_INVENTORY_NEWEST_FIRST=false\n",
+        )
+        .unwrap();
+        let config = ConfigBuilder::default()
+            .load_env(Some(&path))
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!config.inventory_newest_first);
     }
 
     #[tokio::test]

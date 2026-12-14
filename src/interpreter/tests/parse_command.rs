@@ -359,17 +359,16 @@ async fn an_object_scope_is_the_object_and_its_deep_inventory() {
 
 #[tokio::test]
 async fn an_object_scope_descends_into_a_container_before_moving_on() {
-    // The bag arrives first, so depth-first finds its sword before the
-    // sword carried directly.
+    // The bag arrives last, so depth-first visits its contents before the older sibling.
     let r = run(
         "",
         &[SWORD, SWORD2, BAG],
         indoc! { r#"
         mixed *create() {
             object ob;
+            "/sword2"->go(this_object());
             "/bag"->go(this_object());
             "/sword"->go(find_object("/bag"));
-            "/sword2"->go(this_object());
             int r = parse_command("sword", this_object(), "%o", ob);
             object *deep = deep_inventory(this_object());
             return ({ r, ob == find_object("/sword"), sizeof(deep),

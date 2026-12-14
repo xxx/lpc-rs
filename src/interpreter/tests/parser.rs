@@ -369,7 +369,7 @@ async fn an_ordinal_picks_and_past_the_end_reports_the_count() {
         r,
         vec![
             LpcRef::from(1),
-            s("took second sword /sword2"),
+            s("took second sword /sword"),
             LpcRef::from(1),
             s("only 2")
         ]

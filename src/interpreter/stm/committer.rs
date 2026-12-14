@@ -232,6 +232,12 @@ impl Committer {
         }
     }
 
+    pub(crate) fn with_config(config: &lpc_rs_utils::config::Config) -> Self {
+        let mut committer = Self::with_null_mode(config.null_mode);
+        committer.snapshot.inventory_newest_first = config.inventory_newest_first;
+        committer
+    }
+
     pub(crate) fn with_null_mode(mode: NullMode) -> Self {
         let mut committer = Self::new();
         committer.snapshot.null_mode = mode;

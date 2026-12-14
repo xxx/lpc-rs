@@ -1,4 +1,3 @@
-use lpc_rs_core::null_mode::NullMode;
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 
 use lpc_rs_errors::{Result, lpc_error};
@@ -116,7 +115,7 @@ impl GlobalState {
         C: Into<Arc<Config>>,
     {
         let conf = config.into();
-        let (committer_tx, commit_watch, committer_handle) = Self::spawn_committer(conf.null_mode);
+        let (committer_tx, commit_watch, committer_handle) = Self::spawn_committer(&conf);
         let object_space = Arc::new(ObjectSpace::new(conf.clone()));
         object_space.set_committer(committer_tx.clone());
 
@@ -146,7 +145,7 @@ impl GlobalState {
     /// Spawn a committer thread; return its sender, watermark subscription,
     /// and join handle.
     fn spawn_committer(
-        mode: NullMode,
+        config: &Config,
     ) -> (
         flume::Sender<CommitProtocol>,
         tokio::sync::watch::Receiver<stm::Version>,
@@ -154,7 +153,7 @@ impl GlobalState {
     ) {
         let (tx, rx) = flume::unbounded();
         let committer_tx = tx.clone();
-        let committer = Committer::with_null_mode(mode);
+        let committer = Committer::with_config(config);
         let commit_watch = committer.commit_watch();
         let handle = std::thread::Builder::new()
             .name("stm-committer".into())
@@ -173,7 +172,7 @@ impl GlobalState {
         }
         let (committer_tx, rx) = flume::unbounded();
         let loop_tx = committer_tx.clone();
-        let committer = Committer::with_null_mode(state.config.null_mode);
+        let committer = Committer::with_config(&state.config);
         state.attempt_runner = Arc::new(stm::AttemptRunner::new(
             committer_tx.clone(),
             Some(committer.commit_watch()),

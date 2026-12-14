@@ -645,15 +645,7 @@ impl CommittedReader for Arc<GlobalState> {
             return Vec::new();
         };
 
-        inventory
-            .iter()
-            .filter_map(|item| {
-                let LpcRef::Object(weak) = item else {
-                    return None;
-                };
-                weak.upgrade()
-            })
-            .collect()
+        Process::inventory_members(&inventory, self.config.inventory_newest_first).collect()
     }
 
     fn committed_rules(&self, process: &Process) -> RuleList {
