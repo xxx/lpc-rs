@@ -103,6 +103,12 @@ Send an empty object for `receiver_types` to clear it.
   document highlights and symbol search use the LPC syntax tree. Locals
   shadow globals. Qualified calls such as `efun::write` keep their namespace.
   Hover on an efun for its bundled Markdown reference.
+- Hover, completion details and signature help show documentation from the
+  resolved function's source, including unsaved comments. Place a block
+  comment (`/* ... */` or `/** ... */`) or consecutive `//` or `///` lines
+  immediately above a function or its prototype. Leave a blank line to keep
+  an unrelated comment separate. The server recognizes `Function name`,
+  `Description`, `Arguments`, `Returns`, `@param` and `@return` fields.
 - Go to definition on a literal include or inherit path opens its source.
   Lookup follows visible declarations through includes, inherits, named
   parents, auto-includes, auto-inherits and simulated efuns.

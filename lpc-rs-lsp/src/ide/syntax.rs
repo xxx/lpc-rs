@@ -14,6 +14,7 @@ pub struct Symbol {
     pub name: Span,
     pub kind: SymbolKind,
     pub detail: String,
+    pub docs: Option<Span>,
     pub scope: Option<Span>,
     pub private: bool,
     pub public: bool,
@@ -187,6 +188,20 @@ impl Source {
                 _ => {}
             }
         });
+        // A documented prototype can precede an uncommented implementation in the same file.
+        let prototypes: std::collections::HashMap<_, _> = file
+            .symbols
+            .iter()
+            .filter(|s| s.prototype)
+            .filter_map(|s| Some((&file.text[s.name.clone()], s.docs.clone()?)))
+            .collect();
+        if !prototypes.is_empty() {
+            for symbol in &mut file.symbols {
+                if symbol.kind == SymbolKind::FUNCTION && symbol.docs.is_none() {
+                    symbol.docs = prototypes.get(&file.text[symbol.name.clone()]).cloned();
+                }
+            }
+        }
         file
     }
 
@@ -233,7 +248,13 @@ impl Source {
                     &self.text[name.byte_range()]
                 );
             }
+            let docs = if kind == SymbolKind::FUNCTION {
+                super::docs::attached(node, &self.text, &self.text[name.byte_range()])
+            } else {
+                None
+            };
             self.symbols.push(Symbol {
+                docs,
                 name: name.byte_range(),
                 kind,
                 detail,

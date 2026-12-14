@@ -1,4 +1,5 @@
 pub(crate) mod analysis;
+mod docs;
 mod format;
 mod index;
 mod receiver;
@@ -16,8 +17,8 @@ use lpc_rs_errors::span::HasSpan;
 use lsp_server::{ErrorCode, Request, Response};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentFormattingParams,
-    DocumentRangeFormattingParams, Location, Position, Range, SymbolKind,
-    TextDocumentPositionParams, TextEdit, Uri,
+    DocumentRangeFormattingParams, Documentation, Location, MarkupContent, Position, Range,
+    SymbolKind, TextDocumentPositionParams, TextEdit, Uri,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -70,7 +71,7 @@ fn signature_site(text: &str, byte: usize) -> Option<(Span, u32)> {
         .find_map(|(name, n)| Some((name?, n)))
 }
 
-fn signature_help(label: String, active: u32) -> Value {
+fn signature_help(label: String, active: u32, docs: Option<MarkupContent>) -> Value {
     let mut parameters = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -100,7 +101,11 @@ fn signature_help(label: String, active: u32) -> Value {
         }
     }
     let active = active.min(parameters.len().saturating_sub(1) as u32);
-    json!({"signatures":[{"label":label,"parameters":parameters}],"activeSignature":0,"activeParameter":active})
+    let mut signature = json!({"label":label,"parameters":parameters});
+    if let Some(docs) = docs {
+        signature["documentation"] = json!(docs);
+    }
+    json!({"signatures":[signature],"activeSignature":0,"activeParameter":active})
 }
 
 fn suggestions(
@@ -129,6 +134,7 @@ fn suggestions(
             label: name.into(),
             kind: Some(kind),
             detail: Some(symbol.detail.clone()),
+            documentation: file.documentation(symbol).map(Documentation::MarkupContent),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
                 edit_range,
                 name.into(),
@@ -247,12 +253,14 @@ impl Index {
             let files = self.files.read();
             let visible = self.visible(&files, source, &word);
             let name = &source.text[word.clone()];
-            let label = if let Some((_, s)) = find(&visible, name) {
-                (s.kind == SymbolKind::FUNCTION).then(|| s.detail.clone())
+            let signature = if let Some((file, s)) = find(&visible, name) {
+                (s.kind == SymbolKind::FUNCTION)
+                    .then(|| signature_help(s.detail.clone(), n, file.documentation(s)))
             } else {
                 efuns::signature(&source.text, word.start)
+                    .map(|label| signature_help(label, n, Some(efuns::help(name))))
             };
-            return Ok(label.map_or(Value::Null, |label| signature_help(label, n)));
+            return Ok(signature.unwrap_or(Value::Null));
         }
         let word = source.word(byte).or_else(|| {
             (method == "textDocument/completion" && source.text[..byte].ends_with("->"))
@@ -284,7 +292,12 @@ impl Index {
             "textDocument/definition" => Ok(json!(owner.location(symbol.name.clone()))),
             "textDocument/hover" => {
                 let path = owner.path.strip_prefix(&self.root).unwrap_or(&owner.path);
-                let mut value = format!("~~~lpc\n{}\n~~~\n\n`{}`", symbol.detail, path.display());
+                let mut value = format!("~~~lpc\n{}\n~~~", symbol.detail);
+                if let Some(docs) = owner.documentation(symbol) {
+                    value.push_str("\n\n");
+                    value.push_str(&docs.value);
+                }
+                value.push_str(&format!("\n\n`{}`", path.display()));
                 if let Some(path) = hint {
                     let relative = path.strip_prefix(&self.root).unwrap_or(&path);
                     value.push_str(&format!(
@@ -595,7 +608,7 @@ mod tests {
 
     #[test]
     fn signature_help_handles_nested_defaults() {
-        let help = signature_help("mixed run(string s, int *xs = ({1, 2}))".into(), 1);
+        let help = signature_help("mixed run(string s, int *xs = ({1, 2}))".into(), 1, None);
         assert_eq!(help["activeParameter"], 1);
         assert_eq!(
             help["signatures"][0]["parameters"][1]["label"],
@@ -1037,5 +1050,135 @@ int f(){return this_object()->test_method();}"#,
             .run("textDocument/definition", p.params(&uri, "count"))
             .unwrap();
         assert_eq!(location["range"]["start"]["line"], 3);
+    }
+
+    #[test]
+    fn popups_show_the_resolved_functions_docs_and_track_unsaved_changes() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("base.c"),
+            r#"/*
+ * Function name: score
+ * Description  : Compute the player's score.
+ * Arguments:     bonus: Extra points.
+ * Returns:       The final score.
+ */
+int score(int bonus){return bonus;}"#,
+        )
+        .unwrap();
+        let uri = p.open("file.c", "inherit \"/base\"; int go(){return score(42);}");
+        let at = p.params(&uri, "score");
+        let hover = p.index.run("textDocument/hover", at.clone()).unwrap();
+        let value = hover["contents"]["value"].as_str().unwrap();
+        assert!(value.contains("int score(int bonus)"));
+        assert!(value.contains("bonus: Extra points."));
+        assert!(value.contains("The final score."));
+        assert!(!value.contains("Function name"));
+        let items = p.index.run("textDocument/completion", at.clone()).unwrap();
+        let score = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == "score")
+            .unwrap();
+        let docs = &score["documentation"];
+        assert_eq!(docs["kind"], "markdown");
+        assert!(
+            docs["value"]
+                .as_str()
+                .unwrap()
+                .contains("Compute the player's score.")
+        );
+        let help = p
+            .index
+            .run("textDocument/signatureHelp", p.params(&uri, "42"))
+            .unwrap();
+        assert_eq!(&help["signatures"][0]["documentation"], docs);
+        p.open("base.c","/// Updated description.\r\n/// @param bonus New value.\r\n/// @return Result.\r\nint score(int bonus){return bonus;}");
+        let updated = p.index.run("textDocument/hover", at).unwrap();
+        let value = updated["contents"]["value"].as_str().unwrap();
+        assert!(value.contains("Updated description."));
+        assert!(value.contains("`bonus` New value."));
+        assert!(!value.contains("final score"));
+    }
+
+    #[test]
+    fn remote_documentation_survives_conditional_native_stubs() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("object.c"),
+            r#"/*
+ * Function name: query_prop
+ * Description: Find the value of a property.
+ */
+//#define CFUN
+#ifdef CFUN
+mixed query_prop(string prop) = "query_prop";
+#else
+mixed query_prop(string prop){return 0;}
+int unrelated(){return 1;}
+#endif
+"#,
+        )
+        .unwrap();
+        let uri = p.open(
+            "file.c",
+            r#"void f(){"/object"->query_prop("x"); "/object"->unrelated();}"#,
+        );
+        let hover = p
+            .index
+            .run("textDocument/hover", p.params(&uri, "query_prop"))
+            .unwrap();
+        assert!(hover.to_string().contains("Find the value of a property."));
+        assert!(!hover.to_string().contains("CFUN"));
+        let other = p
+            .index
+            .run("textDocument/hover", p.params(&uri, "unrelated"))
+            .unwrap();
+        assert!(!other.to_string().contains("Find the value"));
+    }
+
+    #[test]
+    fn documentation_uses_adjacent_comments_and_ignores_unrelated_text() {
+        let mut p = Project::new();
+        let uri = p.open(
+            "docs.c",
+            r#"/** Documented prototype. */
+int proto(int n);
+int proto(int n){return n;}
+// A line of prose.
+// Continued here.
+int prose(){return 1;} // Trailing remark.
+int next(){return 2;}
+/* Standalone file note. */
+
+int gap(){return 3;}
+/* Function name: wrong
+ * Description: Stale comment.
+ */
+int mismatch(){return 4;}
+/* Function name: compact. Short summary. */
+int compact(){return 5;}
+"#,
+        );
+        for (name, summary) in [
+            ("proto(", "Documented prototype."),
+            ("prose(", "Continued here."),
+            ("compact(", "Short summary."),
+        ] {
+            let hover = p
+                .index
+                .run("textDocument/hover", p.params(&uri, name))
+                .unwrap();
+            assert!(hover.to_string().contains(summary), "{hover}");
+        }
+        for name in ["next(", "gap(", "mismatch("] {
+            let hover = p
+                .index
+                .run("textDocument/hover", p.params(&uri, name))
+                .unwrap();
+            let value = hover["contents"]["value"].as_str().unwrap();
+            assert_eq!(value, format!("~~~lpc\nint {name})\n~~~\n\n`docs.c`"));
+        }
     }
 }

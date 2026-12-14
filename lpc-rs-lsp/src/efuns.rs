@@ -42,7 +42,7 @@ pub fn signature(text: &str, byte: usize) -> Option<String> {
         .map(|proto| proto.to_string())
 }
 
-fn help(name: &str) -> MarkupContent {
+pub fn help(name: &str) -> MarkupContent {
     let docs = documentation(name).unwrap_or("Documentation is not available for this efun.");
     MarkupContent {
         kind: MarkupKind::Markdown,
