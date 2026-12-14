@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::{
     Args,
-    check::{Check, Reports, check},
+    check::{Check, Reports, check_with_analysis},
     documents::{Document, Documents, file_path},
     ide::Index,
 };
@@ -27,11 +27,13 @@ struct State {
     documents: Documents,
     generation: u64,
     published: BTreeSet<Uri>,
+    analysis: Option<crate::ide::analysis::Analysis>,
 }
 
 impl State {
     fn invalidate_checks(&mut self) {
         self.generation += 1;
+        self.analysis = None;
     }
 
     fn diagnostic_notification(
@@ -169,7 +171,10 @@ fn capabilities() -> ServerCapabilities {
             trigger_characters: Some(vec!["(".into(), ",".into()]),
             ..Default::default()
         }),
-        completion_provider: Some(CompletionOptions::default()),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![">".into(), ":".into()]),
+            ..Default::default()
+        }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         ..ServerCapabilities::default()
     }
@@ -252,14 +257,18 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
             }
             let generation = job.generation;
             let config = config.clone();
-            let reports = match tokio::spawn(async move { check(&job, config).await }).await {
-                Ok(reports) => reports,
-                Err(error) => {
-                    eprintln!("lpc-rs-lsp: compiler check failed: {error}");
-                    continue;
-                }
-            };
+            let (reports, analysis) =
+                match tokio::spawn(async move { check_with_analysis(&job, config).await }).await {
+                    Ok(reports) => reports,
+                    Err(error) => {
+                        eprintln!("lpc-rs-lsp: compiler check failed: {error}");
+                        continue;
+                    }
+                };
             let mut state = worker_state.lock();
+            if state.generation == generation {
+                state.analysis = Some(analysis);
+            }
             for notification in state.publish(generation, reports) {
                 if sender.send(notification.into()).is_err() {
                     return;
@@ -287,6 +296,10 @@ fn serve(connection: &Connection, args: Args, runtime: &tokio::runtime::Runtime)
                         "server is shutting down".into(),
                     )
                 } else {
+                    let analysis = state.lock().analysis.take();
+                    if let Some(analysis) = analysis {
+                        index.apply_analysis(analysis);
+                    }
                     index.request(request)
                 };
                 connection.sender.send(response.into())?;

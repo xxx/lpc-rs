@@ -67,9 +67,18 @@ keeps formatting manual so saves preserve existing indentation.
 - Go to definition on a literal include or inherit path opens its source.
   Lookup follows visible declarations through includes, inherits, named
   parents, auto-includes, auto-inherits and simulated efuns.
-- Rename edits local variables and parameters in the open document. It
-  declines incomplete syntax trees, reserved words, conflicting names and
-  nonlocal symbols. Review the edit preview, especially around macros.
+- Type `->` after a known receiver to list its public methods. Navigation,
+  references, signatures and hover use the same lookup. This covers
+  `this_object()`, literal object paths and simple object macros from headers.
+  Compiler checks supply expanded inherit paths and constant string receivers
+  for open objects. Changing a buffer discards those results until the next
+  successful check.
+- Rename works for locals, parameters and unambiguous functions and globals.
+  Private declarations stay within the defining object. Other project renames
+  require the background scan to finish. The server rejects nonlocal renames
+  when it finds uncertain references, matching callback strings or macros,
+  documented driver hooks, or conflicting names in affected files. Review the
+  proposed edits before applying them.
 - Document and selection formatting adjust leading indentation using the
   editor's tab settings. They leave incomplete files alone and preserve
   multiline strings, comment interiors and preprocessor continuations.
@@ -83,10 +92,11 @@ inherited objects currently compile fully.
 ## Current limits
 
 Each server process uses one mudlib configuration. The compiler checks open
-`.c` objects on open and save, including their headers. Navigation uses
-unexpanded source and can differ from the compiler on conditional code,
-complex macros, multiple inheritance and runtime dispatch. The server skips
-dynamic member lookups and does not rename globals or functions.
+`.c` objects on open and save, including their headers. The syntax index can
+differ from the compiler on conditional code, complex macros and multiple
+inheritance. A call through a runtime receiver such as `this_player()` has no
+known target. Computed strings, unindexed files and runtime references can
+escape a rename. Renaming a persisted global does not migrate saved data.
 
 The server indexes UTF-8 `.c`, `.h` and `.lpc` files under the mudlib root in
 the background. Results can be partial during startup. The scan skips

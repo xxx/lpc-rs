@@ -28,4 +28,29 @@ fn main() {
         code,
     )
     .expect("generated efun documentation");
+    println!("cargo:rerun-if-changed=../doc/apply");
+    let mut hooks = std::collections::BTreeSet::new();
+    for category in fs::read_dir("../doc/apply").expect("apply documentation directory") {
+        let path = category.expect("apply documentation category").path();
+        if !path.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(path).expect("apply reference directory") {
+            let path = entry.expect("apply reference").path();
+            if path.extension().is_some_and(|e| e == "md")
+                && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+                && !matches!(name, "README" | "parser_handlers")
+            {
+                hooks.insert(name.to_owned());
+            }
+        }
+    }
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("driver_hooks.rs"),
+        format!(
+            "const DRIVER_HOOKS: &[&str] = &{:?};",
+            hooks.into_iter().collect::<Vec<_>>()
+        ),
+    )
+    .expect("driver hook list");
 }

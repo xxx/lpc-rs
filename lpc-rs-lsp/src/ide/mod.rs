@@ -1,5 +1,7 @@
+pub(crate) mod analysis;
 mod format;
 mod index;
+mod rename;
 mod syntax;
 
 use crate::{
@@ -159,7 +161,7 @@ fn symbols<'a>(files: impl Iterator<Item = &'a Source>, query: &str, limit: usiz
 }
 
 impl Index {
-    pub fn request(&self, request: Request) -> Response {
+    pub fn request(&mut self, request: Request) -> Response {
         let method = request.method.as_str();
         let result = self.run(method, request.params);
         match result {
@@ -173,9 +175,9 @@ impl Index {
         }
     }
 
-    fn run(&self, method: &str, params: Value) -> Result<Value, String> {
-        let files = self.files.read();
+    fn run(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if method == "workspace/symbol" {
+            let files = self.files.read();
             let query = params["query"].as_str().ok_or("Missing symbol query")?;
             return Ok(symbols(files.values().map(|s| s.as_ref()), query, 256));
         }
@@ -197,9 +199,11 @@ impl Index {
         }
         let uri: Uri = serde_json::from_value(params["textDocument"]["uri"].clone())
             .map_err(|e| e.to_string())?;
-        let Some(source) = file_path(&uri).and_then(|path| files.get(&path)) else {
+        let Some(current) = file_path(&uri).and_then(|path| self.files.read().get(&path).cloned())
+        else {
             return Ok(Value::Null);
         };
+        let source = &current;
         match method {
             "textDocument/documentSymbol" => {
                 return Ok(symbols(std::iter::once(source.as_ref()), "", usize::MAX));
@@ -237,6 +241,8 @@ impl Index {
             let Some((word, n)) = signature_site(&source.text, byte) else {
                 return Ok(Value::Null);
             };
+            self.prepare_receiver(&source.path, &word);
+            let files = self.files.read();
             let visible = self.visible(&files, source, &word);
             let name = &source.text[word.clone()];
             let label = if let Some((_, s)) = find(&visible, name) {
@@ -246,13 +252,19 @@ impl Index {
             };
             return Ok(label.map_or(Value::Null, |label| signature_help(label, n)));
         }
-        let Some(word) = source.word(byte) else {
+        let word = source.word(byte).or_else(|| {
+            (method == "textDocument/completion" && source.text[..byte].ends_with("->"))
+                .then_some(byte..byte)
+        });
+        let Some(word) = word else {
             return Ok(match method {
                 "textDocument/completion" => json!(efuns::complete(&source.text, at.position)),
                 "textDocument/hover" => json!(efuns::hover(&source.text, at.position)),
                 _ => Value::Null,
             });
         };
+        self.prepare_receiver(&source.path, &word);
+        let files = self.files.read();
         let visible = self.visible(&files, source, &word);
         if method == "textDocument/completion" {
             return Ok(suggestions(source, word, at.position, byte, &visible));
@@ -275,7 +287,21 @@ impl Index {
                 )
             }
             "textDocument/prepareRename" | "textDocument/rename" => {
-                if symbol.scope.is_none() || source.errors || source.path != owner.path {
+                if symbol.scope.is_none() {
+                    if method == "textDocument/prepareRename" {
+                        return Ok(if self.renameable(target) {
+                            json!(range(&source.text, word))
+                        } else {
+                            Value::Null
+                        });
+                    }
+                    return self.rename_project(
+                        &files,
+                        target,
+                        params["newName"].as_str().ok_or("Missing new name")?,
+                    );
+                }
+                if source.errors || source.path != owner.path {
                     return if method == "textDocument/prepareRename" {
                         Ok(Value::Null)
                     } else {
@@ -347,10 +373,13 @@ impl Index {
                 continue;
             }
             let before = file.text[..word.start].trim_end();
-            if before.ends_with("->") || before.ends_with('.') {
+            if before.ends_with('.') {
                 continue;
             }
-            let binding = if before.ends_with("::") {
+            let binding = if before.ends_with("::")
+                || before.ends_with("->")
+                || file.members.contains_key(&word.start)
+            {
                 find(&self.visible(files, file, word), name)
             } else if let Some(local) = file
                 .symbols
@@ -609,5 +638,216 @@ mod tests {
             .run("workspace/symbol", json!({"query":"GET"}))
             .unwrap();
         assert_eq!(matching[0]["name"], "get");
+    }
+
+    #[test]
+    fn member_navigation_resolves_headers_and_only_public_methods() {
+        let mut p = Project::new();
+        fs::write(
+            p.dir.path().join("defs.h"),
+            "#define SERVICE (\"/server\")\n",
+        )
+        .unwrap();
+        fs::write(p.dir.path().join("server.c"),"inherit \"/base\"; private int hidden(){return 0;} protected void secret(){} static int internal(){return 1;} int read(int n){ return n; }").unwrap();
+        fs::write(p.dir.path().join("base.c"), "void inherited(){}").unwrap();
+        let uri=p.open("test.c","#include \"defs.h\"\nvoid f(){ SERVICE->read(1); \"/server\"->inherited(); SERVICE->hidden(); }");
+        let at = p.params(&uri, "read(");
+        let location = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert!(location["uri"].as_str().unwrap().ends_with("server.c"));
+        assert!(
+            p.index
+                .run("textDocument/hover", at.clone())
+                .unwrap()
+                .to_string()
+                .contains("int read(int n)")
+        );
+        let items = p.index.run("textDocument/completion", at.clone()).unwrap();
+        let labels: Vec<_> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["read", "inherited"]);
+        let refs = p.index.run("textDocument/references", at).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 1);
+        assert!(
+            p.index
+                .run("textDocument/definition", p.params(&uri, "hidden()"))
+                .unwrap()
+                .is_null()
+        );
+        assert!(
+            p.index
+                .run("textDocument/definition", p.params(&uri, "inherited()"))
+                .unwrap()["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/base.c")
+        );
+        let uri = p.open("test.c", "#include \"defs.h\"\nvoid f(){ SERVICE->");
+        let at = json!({"textDocument":{"uri":uri},"position":position(&p.docs[&uri].text,p.docs[&uri].text.len())});
+        assert!(
+            p.index
+                .run("textDocument/completion", at)
+                .unwrap()
+                .to_string()
+                .contains("inherited")
+        );
+    }
+
+    #[tokio::test]
+    async fn compiler_paths_follow_macro_expansion_until_the_document_changes() {
+        use crate::check::{Check, check_with_analysis};
+        let mut p = Project::new();
+        let config = ConfigBuilder::default()
+            .lib_dir(p.dir.path().to_string_lossy())
+            .build()
+            .unwrap();
+        fs::write(p.dir.path().join("parent.c"), "int value(){return 42;}").unwrap();
+        fs::write(p.dir.path().join("other.c"), "int value(){return 9;}").unwrap();
+        let uri = p.open(
+            "child.c",
+            r#"#define ROOT "/"
+inherit ROOT + "parent" parent;
+int go() { return parent::value() + (ROOT + "other")->value(); }
+"#,
+        );
+        let job = Check {
+            generation: 1,
+            documents: p.docs.clone(),
+        };
+        let (reports, analysis) = check_with_analysis(&job, config.into()).await;
+        assert!(reports[&uri].is_empty(), "{reports:?}");
+        p.index.apply_analysis(analysis);
+        let target = p
+            .index
+            .run(
+                "textDocument/definition",
+                p.params(&uri, "ROOT + \"parent\""),
+            )
+            .unwrap();
+        assert!(
+            target["uri"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("parent.c")),
+            "{target}"
+        );
+        let at = p.params(&uri, "value();");
+        let remote = p.index.run("textDocument/definition", at.clone()).unwrap();
+        assert!(
+            remote["uri"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("other.c")),
+            "{remote}"
+        );
+        p.open("child.c", &p.docs[&uri].text.replace("other", "moved"));
+        assert!(
+            p.index
+                .run("textDocument/definition", at)
+                .unwrap()
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn rename_builds_a_workspace_edit_for_inherited_and_remote_calls() {
+        let mut p = Project::new();
+        let owner = p.open("server.c", "int query_total(int n){ return n+1; }");
+        let child = p.open(
+            "child.c",
+            "inherit \"/server\" api; int inherited(){ return api::query_total(2); }",
+        );
+        let remote = p.open("client.c", "int go(){return \"/server\"->query_total(2);}");
+        let mut at = p.params(&child, "query_total");
+        at["newName"] = json!("query_amount");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        p.index
+            .scanned
+            .store(true, std::sync::atomic::Ordering::Release);
+        let edit = p.index.run("textDocument/rename", at.clone()).unwrap();
+        for uri in [owner, child, remote] {
+            let edits = edit["changes"][uri.as_str()].as_array().unwrap();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0]["newText"], "query_amount");
+        }
+        p.open("other.c", "int x(object obj){return obj->query_total(3);}");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        p.open("other.c", "void cb(){call_out(\"query_total\",1);}");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        p.open("other.c", "#define READ query_total\n");
+        assert!(p.index.run("textDocument/rename", at).is_err());
+    }
+
+    #[test]
+    fn rename_private_symbols_detects_conflicts_and_preserves_comments() {
+        let mut p = Project::new();
+        let uri=p.open("private.c","private int stored_value; // stored_value\nprivate int get_value() { return stored_value; }");
+        let mut at = p.params(&uri, "stored_value;");
+        at["newName"] = json!("stored_count");
+        let edit = p.index.run("textDocument/rename", at.clone()).unwrap();
+        assert_eq!(edit["changes"][uri.as_str()].as_array().unwrap().len(), 2);
+        at["newName"] = json!("get_value");
+        assert!(p.index.run("textDocument/rename", at).is_err());
+    }
+
+    #[test]
+    fn private_inheritance_is_not_reexported() {
+        let mut p = Project::new();
+        p.open("base.c", "int ancestor(){return 2;}");
+        p.open("mid.c", "private inherit \"/base\";");
+        let uri = p.open(
+            "grandchild.c",
+            "inherit \"/mid\"; int go(){return ancestor();}",
+        );
+        assert!(
+            p.index
+                .run("textDocument/definition", p.params(&uri, "ancestor"))
+                .unwrap()
+                .is_null()
+        );
+    }
+    #[test]
+    fn workspace_rename_refuses_stale_disk_sources_and_driver_hooks() {
+        let mut p = Project::new();
+        let base = p.dir.path().join("base.c");
+        fs::write(&base, "int original(){return 1;}").unwrap();
+        let child = p.open("child.c", "inherit \"/base\"; void create(){original();}");
+        p.index
+            .scanned
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut at = p.params(&child, "original");
+        at["newName"] = json!("valid_read");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_err());
+        at["newName"] = json!("replacement");
+        assert!(p.index.run("textDocument/rename", at.clone()).is_ok());
+        fs::write(&base, "int inserted; int original(){return 1;}").unwrap();
+        assert!(
+            p.index
+                .run("textDocument/rename", at)
+                .unwrap_err()
+                .contains("changed outside")
+        );
+        assert_eq!(
+            p.index
+                .run("textDocument/prepareRename", p.params(&child, "create"))
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn object_receivers_and_bound_pointers_resolve_the_same_public_symbol() {
+        let mut p = Project::new();
+        let uri = p.open(
+            "local.c",
+            r#"int test_method(){return 1;}
+function bound(){return &("/local")->test_method();}
+int f(){return this_object()->test_method();}"#,
+        );
+        let mut at = p.params(&uri, "test_method();");
+        at["context"] = json!({"includeDeclaration":true});
+        let refs = p.index.run("textDocument/references", at).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 3, "{refs}");
     }
 }

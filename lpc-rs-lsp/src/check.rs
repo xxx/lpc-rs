@@ -24,7 +24,25 @@ pub struct Check {
     pub documents: Documents,
 }
 
-pub async fn check(job: &Check, config: Arc<Config>) -> Reports {
+#[cfg(test)]
+async fn check(job: &Check, config: Arc<Config>) -> Reports {
+    check_with_analysis(job, config).await.0
+}
+
+pub async fn check_with_analysis(
+    job: &Check,
+    config: Arc<Config>,
+) -> (Reports, crate::ide::analysis::Analysis) {
+    let mut analysis = crate::ide::analysis::Analysis::new();
+    let reports = run(job, config, &mut analysis).await;
+    (reports, analysis)
+}
+
+async fn run(
+    job: &Check,
+    config: Arc<Config>,
+    analysis: &mut crate::ide::analysis::Analysis,
+) -> Reports {
     let sources = DiagnosticSources::scoped();
     let overlay = Arc::new(Overlay::new(&job.documents));
     let mut builder = CompilerBuilder::default();
@@ -95,7 +113,9 @@ pub async fn check(job: &Check, config: Arc<Config>) -> Reports {
             }
         };
         match compiler.analyze_string(path, &*document.text).await {
-            Ok((_, context)) => {
+            Ok((mut program, context)) => {
+                let resolved = crate::ide::analysis::collect(&mut program, &context).await;
+                analysis.insert(document.path.clone(), resolved);
                 for error in context.diagnostics.errors().iter().chain(
                     context
                         .inherited_warnings

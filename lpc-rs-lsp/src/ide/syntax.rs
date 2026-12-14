@@ -1,5 +1,8 @@
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
+use lpc_rs_core::{
+    function_flags::FunctionFlags, global_var_flags::GlobalVarFlags, visibility::Visibility,
+};
 use lsp_types::{Location, SymbolKind};
 use tree_sitter::{Node, Parser, Tree};
 
@@ -13,6 +16,7 @@ pub struct Symbol {
     pub detail: String,
     pub scope: Option<Span>,
     pub private: bool,
+    pub public: bool,
     pub prototype: bool,
 }
 
@@ -25,7 +29,15 @@ impl Symbol {
     }
 }
 
+pub struct Member {
+    pub receiver: Span,
+    pub end: usize,
+}
+
 pub struct Link {
+    pub end: usize,
+    pub restricted: bool,
+    pub private: bool,
     pub span: Span,
     pub path: String,
     pub namespace: Option<String>,
@@ -39,6 +51,7 @@ pub struct Source {
     pub text: Arc<str>,
     pub symbols: Vec<Symbol>,
     pub links: Vec<Link>,
+    pub members: std::collections::HashMap<usize, Member>,
     pub words: Vec<Span>,
     pub errors: bool,
 }
@@ -96,6 +109,7 @@ impl Source {
             text,
             symbols: vec![],
             links: vec![],
+            members: Default::default(),
             words: vec![],
             errors: tree.root_node().has_error(),
         };
@@ -111,12 +125,42 @@ impl Source {
                             "class_construction" => "constructor",
                             "scoped_function_name" => "ancestor",
                             "inheritance" => "namespace",
-                            "member_access" => "member",
-                            "call_other" => "function",
+                            "call_other" | "member_access" => {
+                                let field = if parent.kind() == "call_other" {
+                                    "function"
+                                } else {
+                                    "member"
+                                };
+                                if parent.child_by_field_name(field) == Some(node)
+                                    && parent
+                                        .child_by_field_name("operator")
+                                        .is_some_and(|op| op.kind() == "->")
+                                    && let Some(receiver) = parent.child_by_field_name("object")
+                                {
+                                    file.members.insert(
+                                        node.start_byte(),
+                                        Member {
+                                            receiver: receiver.byte_range(),
+                                            end: parent.end_byte(),
+                                        },
+                                    );
+                                    return false;
+                                }
+                                field
+                            }
                             "function_pointer"
-                                if parent.child_by_field_name("receiver").is_some() =>
+                                if parent.child_by_field_name("function") == Some(node) =>
                             {
-                                "function"
+                                if let Some(receiver) = parent.child_by_field_name("receiver") {
+                                    file.members.insert(
+                                        node.start_byte(),
+                                        Member {
+                                            receiver: receiver.byte_range(),
+                                            end: parent.end_byte(),
+                                        },
+                                    );
+                                }
+                                return false;
                             }
                             _ => return false,
                         };
@@ -163,9 +207,16 @@ impl Source {
                 "preproc_def" | "preproc_function_def" | "parameter" => node.end_byte(),
                 _ => name.end_byte(),
             };
-            let private = node.children(&mut node.walk()).any(|child| {
-                child.kind() == "type_modifier" && &self.text[child.byte_range()] == "private"
-            });
+            let modifiers: Vec<_> = node
+                .children(&mut node.walk())
+                .filter(|n| n.kind() == "type_modifier")
+                .map(|n| &self.text[n.byte_range()])
+                .collect();
+            let visibility_flag = if kind == SymbolKind::FUNCTION {
+                FunctionFlags::from(modifiers.as_slice()).visibility()
+            } else {
+                GlobalVarFlags::from(modifiers).visibility()
+            };
             let bytes = node.start_byte()..end;
             let mut detail = self.text[bytes]
                 .split_whitespace()
@@ -186,7 +237,8 @@ impl Source {
                 kind,
                 detail,
                 scope: visibility.clone(),
-                private,
+                private: visibility_flag == Visibility::Private,
+                public: visibility_flag == Visibility::Public,
                 prototype: kind == SymbolKind::FUNCTION && body.is_some_and(|b| b.kind() == ";"),
             });
         }
@@ -197,21 +249,36 @@ impl Source {
         let Some(target) = node.child_by_field_name(if inherit { "source" } else { "path" }) else {
             return;
         };
-        let span = target.byte_range();
+        let mut cursor = node.walk();
+        let end = if inherit {
+            node.children_by_field_name("source", &mut cursor)
+                .last()
+                .map_or(target.end_byte(), |n| n.end_byte())
+        } else {
+            target.end_byte()
+        };
+        let span = target.start_byte()..end;
         let raw = &self.text[span.clone()];
         let system = raw.starts_with('<');
         let path = raw.trim_matches(['"', '<', '>']);
-        let path = if target.kind() == "identifier" {
-            let Some(value) = self
-                .symbols
+        let path = if end != target.end_byte() || target.kind() == "concatenated_string" {
+            ""
+        } else if target.kind() == "identifier" {
+            self.symbols
                 .iter()
                 .rev()
-                .find(|s| s.kind == SymbolKind::CONSTANT && &self.text[s.name.clone()] == path)
-                .and_then(|s| s.detail.split('"').nth(1))
-            else {
-                return;
-            };
-            value
+                .find(|s| s.kind == SymbolKind::CONSTANT && self.name(s) == path)
+                .and_then(|s| {
+                    s.detail
+                        .strip_prefix("#define ")?
+                        .strip_prefix(path)?
+                        .strip_prefix(' ')?
+                        .trim_matches(['(', ')'])
+                        .strip_prefix('"')?
+                        .strip_suffix('"')
+                })
+                .filter(|value| !value.contains('"'))
+                .unwrap_or("")
         } else {
             path
         };
@@ -219,6 +286,13 @@ impl Source {
             .child_by_field_name("namespace")
             .map(|n| self.text[n.byte_range()].to_owned());
         self.links.push(Link {
+            end: node.end_byte(),
+            private: node
+                .children(&mut node.walk())
+                .any(|n| &self.text[n.byte_range()] == "private"),
+            restricted: node
+                .children(&mut node.walk())
+                .any(|n| matches!(&self.text[n.byte_range()], "private" | "protected")),
             span,
             path: path.to_owned(),
             namespace,

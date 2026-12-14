@@ -6,18 +6,23 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tree_sitter::Parser;
 
 pub(super) type Files = HashMap<PathBuf, Arc<Source>>;
 
 pub struct Index {
+    analysis: super::analysis::Analysis,
     pub files: Arc<RwLock<Files>>,
     pub root: PathBuf,
     includes: Vec<PathBuf>,
     implicit: Vec<PathBuf>,
-    open: HashMap<PathBuf, i32>,
+    pub(super) open: HashMap<PathBuf, i32>,
+    pub(super) scanned: Arc<AtomicBool>,
     parser: Parser,
 }
 
@@ -35,8 +40,10 @@ fn read(path: &Path, parser: &mut Parser) -> Option<Arc<Source>> {
 }
 
 fn object(mut path: PathBuf) -> PathBuf {
-    if path.extension().is_none() {
-        path.set_extension("c");
+    if path.extension().is_none_or(|s| s != "c") {
+        let mut name = path.into_os_string();
+        name.push(".c");
+        path = PathBuf::from(name);
     }
     path
 }
@@ -65,7 +72,9 @@ impl Index {
             includes,
             implicit,
             open: HashMap::new(),
+            scanned: Default::default(),
             parser: parser(),
+            analysis: Default::default(),
         }
     }
 
@@ -73,6 +82,7 @@ impl Index {
         if self.root.parent().is_none() || self.root.as_os_str().is_empty() {
             return;
         }
+        let scanned = self.scanned.clone();
         let files = Arc::downgrade(&self.files);
         let mut dirs = vec![self.root.clone()];
         std::thread::spawn(move || {
@@ -108,10 +118,22 @@ impl Index {
                     }
                 }
             }
+            scanned.store(true, Ordering::Release);
         });
     }
 
     fn target(&self, source: &Source, link: &Link) -> Option<PathBuf> {
+        if link.inherit
+            && let Some(path) = self
+                .analysis
+                .get(&source.path)
+                .and_then(|a| a.inherits.get(&link.end))
+        {
+            return Some(path.clone());
+        }
+        if link.path.is_empty() {
+            return None;
+        }
         if let Some(target) = link.resolved.get() {
             return Some(target.clone());
         }
@@ -144,8 +166,15 @@ impl Index {
 
     pub fn sync(&mut self, documents: &Documents) {
         let mut queue = Vec::new();
+        let old_count = self.open.len();
         for doc in documents.values() {
-            if self.open.insert(doc.path.clone(), doc.version) == Some(doc.version) {
+            if self.open.insert(doc.path.clone(), doc.version) == Some(doc.version)
+                && self
+                    .files
+                    .read()
+                    .get(&doc.path)
+                    .is_some_and(|file| Arc::ptr_eq(&file.text, &doc.text))
+            {
                 continue;
             }
             let tree = parse(&mut self.parser, &doc.text);
@@ -165,11 +194,30 @@ impl Index {
             }
             false
         });
-        if queue.is_empty() {
+        if queue.is_empty() && old_count == self.open.len() {
             return;
         }
-        let mut seen = HashSet::new();
+        self.analysis.clear();
         queue.extend(self.implicit.iter().cloned());
+        self.load(queue);
+    }
+
+    pub fn apply_analysis(&mut self, analysis: super::analysis::Analysis) {
+        let queue = analysis
+            .values()
+            .flat_map(|r| {
+                r.inherits
+                    .values()
+                    .chain(r.receivers.values().map(|(_, p)| p))
+            })
+            .cloned()
+            .collect();
+        self.analysis = analysis;
+        self.load(queue);
+    }
+
+    fn load(&mut self, mut queue: Vec<PathBuf>) {
+        let mut seen = HashSet::new();
         while let Some(path) = queue.pop() {
             if seen.len() >= 512 {
                 break;
@@ -198,6 +246,137 @@ impl Index {
         self.target(source, source.links.iter().find(|l| l.span.contains(&at))?)
     }
 
+    pub fn prepare_receiver(&mut self, path: &Path, word: &Span) {
+        let target = {
+            let files = self.files.read();
+            let Some(source) = files.get(path) else {
+                return;
+            };
+            self.receiver_path(&files, source, word)
+                .filter(|p| !files.contains_key(p))
+        };
+        if let Some(target) = target {
+            self.load(vec![target]);
+        }
+    }
+
+    fn receiver_path(&self, files: &Files, source: &Source, word: &Span) -> Option<PathBuf> {
+        let receiver = if let Some(member) = source.members.get(&word.start) {
+            if let Some((name, path)) = self
+                .analysis
+                .get(&source.path)
+                .and_then(|a| a.receivers.get(&member.end))
+                && name == &source.text[word.clone()]
+            {
+                return Some(path.clone());
+            }
+            &source.text[member.receiver.clone()]
+        } else {
+            let before = source.text[..word.start]
+                .trim_end()
+                .strip_suffix("->")?
+                .trim_end();
+            if before.ends_with("this_object()") {
+                return Some(source.path.clone());
+            }
+            if let Some(prefix) = before.strip_suffix('"') {
+                &before[prefix.rfind('"')?..]
+            } else {
+                before
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()?
+            }
+        };
+        let mut expression = receiver.trim();
+        let mut visible = None;
+        for _ in 0..12 {
+            if expression == "this_object()" {
+                return Some(source.path.clone());
+            }
+            if let Some(inner) = expression
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                expression = inner.trim();
+                continue;
+            }
+            if let Some(literal) = expression
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                if !literal.starts_with('/') || literal.contains(['"', '\\']) {
+                    return None;
+                }
+                let path = object(self.root.join(literal.trim_start_matches('/')));
+                let canonical = path
+                    .canonicalize()
+                    .ok()
+                    .or_else(|| self.open.contains_key(&path).then_some(path))?;
+                return canonical.starts_with(&self.root).then_some(canonical);
+            }
+            if expression.is_empty() || !expression.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            let candidates = visible.get_or_insert_with(|| self.visible(files, source, &(0..0)));
+            let mut macros = candidates.iter().filter(|(f, s)| {
+                s.kind == lsp_types::SymbolKind::CONSTANT && f.name(s) == expression
+            });
+            let (_, symbol) = macros.next()?;
+            if macros.next().is_some() {
+                return None;
+            }
+            expression = symbol
+                .detail
+                .strip_prefix("#define ")?
+                .strip_prefix(expression)?
+                .strip_prefix(' ')?
+                .trim();
+        }
+        None
+    }
+
+    fn methods<'a>(
+        &self,
+        files: &'a Files,
+        source: &Source,
+        word: &Span,
+    ) -> Vec<(&'a Source, &'a Symbol)> {
+        let Some(target) = self.receiver_path(files, source, word) else {
+            return vec![];
+        };
+        let mut methods = Vec::new();
+        let mut stack = vec![target];
+        let mut names = HashSet::new();
+        let mut seen = HashSet::new();
+        while let Some(path) = stack.pop() {
+            let Some(file) = files.get(&path) else {
+                continue;
+            };
+            if !seen.insert(path) {
+                continue;
+            }
+            methods.extend(
+                file.symbols
+                    .iter()
+                    .filter(|s| {
+                        s.kind == lsp_types::SymbolKind::FUNCTION
+                            && !s.prototype
+                            && names.insert(file.name(s))
+                            && s.public
+                    })
+                    .map(|s| (file.as_ref(), s)),
+            );
+            stack.extend(
+                file.links
+                    .iter()
+                    .filter(|link| !link.restricted)
+                    .filter_map(|link| self.target(file, link)),
+            );
+        }
+        methods
+    }
+
     pub fn visible<'a>(
         &self,
         files: &'a Files,
@@ -205,7 +384,10 @@ impl Index {
         word: &Span,
     ) -> Vec<(&'a Source, &'a Symbol)> {
         let before = source.text[..word.start].trim_end();
-        if before.ends_with("->") || before.ends_with('.') {
+        if source.members.contains_key(&word.start) || before.ends_with("->") {
+            return self.methods(files, source, word);
+        }
+        if before.ends_with('.') {
             return vec![];
         }
         let namespace = before.strip_suffix("::").map(|s| {
@@ -233,10 +415,16 @@ impl Index {
             stack.extend(self.implicit.iter().rev().map(PathBuf::as_path));
             stack.push(&source.path);
         } else {
+            let explicit = source
+                .links
+                .iter()
+                .any(|link| link.inherit && link.namespace.as_deref() == namespace);
             for link in &source.links {
                 if link.inherit
-                    && (namespace == Some("") || link.namespace.as_deref() == namespace)
                     && let Some(target) = self.target(source, link)
+                    && (namespace == Some("")
+                        || link.namespace.as_deref() == namespace
+                        || !explicit && target.file_stem().and_then(|s| s.to_str()) == namespace)
                     && let Some(file) = files.get(&target)
                 {
                     stack.push(&file.path);
@@ -261,6 +449,9 @@ impl Index {
                     .map(|s| (file.as_ref(), s)),
             );
             for link in &file.links {
+                if link.private && file.path != source.path {
+                    continue;
+                }
                 if let Some(path) = self.target(file, link)
                     && let Some(dep) = files.get(&path)
                 {
