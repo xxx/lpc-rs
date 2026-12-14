@@ -128,6 +128,24 @@ fn system_include_falls_back_to_the_sibling_and_never_an_unrelated_root_file() {
 }
 
 #[test]
+fn definition_tracks_a_macro_include_across_edits() {
+    let mut p = Project::new();
+    for header in ["first.h", "second.h"] {
+        let path = p.dir.path().join(header);
+        fs::write(&path, "int value;\n").unwrap();
+        let owner = p.open(
+            "owner.c",
+            &format!("#define HEADER \"{header}\"\n#include HEADER\nint f(){{ return value; }}"),
+        );
+        let def = p
+            .index
+            .run("textDocument/definition", p.params(&owner, "value"))
+            .unwrap();
+        assert_eq!(def["uri"], json!(file_uri(&path).unwrap()));
+    }
+}
+
+#[test]
 fn unchanged_quoted_include_follows_overlay_priority_on_open_and_close() {
     let mut p = includes();
     let shared = p.open("sys/shared.h", "int value;\n");
