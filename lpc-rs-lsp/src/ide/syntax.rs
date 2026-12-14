@@ -1,4 +1,4 @@
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 
 use lpc_rs_core::{
     function_flags::FunctionFlags, global_var_flags::GlobalVarFlags, visibility::Visibility,
@@ -51,11 +51,19 @@ pub struct Link {
 pub struct Source {
     pub path: PathBuf,
     pub text: Arc<str>,
-    pub symbols: Vec<Symbol>,
-    pub links: Vec<Link>,
-    pub members: std::collections::HashMap<usize, Member>,
-    pub words: Vec<Span>,
+    pub symbols: Box<[Symbol]>,
+    pub links: Box<[Link]>,
+    pub members: HashMap<usize, Member>,
+    pub words: Box<[Span]>,
     pub errors: bool,
+}
+
+struct SourceBuilder {
+    text: Arc<str>,
+    symbols: Vec<Symbol>,
+    links: Vec<Link>,
+    members: HashMap<usize, Member>,
+    words: Vec<Span>,
 }
 
 pub fn parser() -> Parser {
@@ -106,14 +114,12 @@ fn scope(mut node: Node<'_>) -> Option<Span> {
 
 impl Source {
     pub fn new(path: PathBuf, text: Arc<str>, tree: &Tree) -> Self {
-        let mut file = Self {
-            path,
+        let mut file = SourceBuilder {
             text,
             symbols: vec![],
             links: vec![],
             members: Default::default(),
             words: vec![],
-            errors: tree.root_node().has_error(),
         };
         visit(tree.root_node(), |node| {
             if node.is_missing() {
@@ -189,7 +195,7 @@ impl Source {
             }
         });
         // A documented prototype can precede an uncommented implementation in the same file.
-        let prototypes: std::collections::HashMap<_, _> = file
+        let prototypes: HashMap<_, _> = file
             .symbols
             .iter()
             .filter(|s| s.prototype)
@@ -202,9 +208,19 @@ impl Source {
                 }
             }
         }
-        file
+        Self {
+            path,
+            text: file.text,
+            symbols: file.symbols.into_boxed_slice(),
+            links: file.links.into_boxed_slice(),
+            members: file.members,
+            words: file.words.into_boxed_slice(),
+            errors: tree.root_node().has_error(),
+        }
     }
+}
 
+impl SourceBuilder {
     fn declare(&mut self, node: Node<'_>, kind: SymbolKind, local: bool) {
         let visibility = if local {
             let Some(span) = scope(node) else { return };
@@ -294,7 +310,7 @@ impl Source {
             self.symbols
                 .iter()
                 .rev()
-                .find(|s| s.kind == SymbolKind::CONSTANT && self.name(s) == path)
+                .find(|s| s.kind == SymbolKind::CONSTANT && &self.text[s.name.clone()] == path)
                 .and_then(|s| {
                     s.detail
                         .strip_prefix("#define ")?
@@ -327,7 +343,9 @@ impl Source {
             system,
         });
     }
+}
 
+impl Source {
     // Mudlibs may keep a native stub and an LPC implementation in separate branches.
     pub fn method_definitions(&self) -> impl Iterator<Item = &Symbol> {
         self.symbols
