@@ -52,6 +52,12 @@ object's or the master's). Ids and adjectives may be several words. An object
 that defines no `parse_command_id_list()` is asked `id(phrase)` instead, with
 the phrase after the numeral and no adjective handling.
 
+Without a numeral, `%i` and `%l` prefer singular matches across the whole
+scope. If any exist, the result contains `1` and just those objects in
+scope order. Otherwise it contains `0` and the plural matches. For example,
+if a bag answers to `chips` and a microchip lists `chips` as its plural,
+bare `chips` selects the bag. With only microchips present it selects them all.
+
 The numeral is written first in `%i`/`%l`'s array: `> 0` for a count (`3`,
 `three`), `< 0` for an ordinal (`2nd`, `second`), `0` for the master's all
 word or for a bare plural (`swords`). A count above one or the all word
