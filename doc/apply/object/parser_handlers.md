@@ -131,6 +131,10 @@ precedes the selection protocols below; modifiers apply independently to each
 capture and do not change counts, ordinals, or plural action types. See
 [`parse_sentence`](../../efun/parse_sentence.md#scope) for supplied scope trees.
 
+For each unnumbered noun phrase, the [resolver](../../efun/parse_command.md#nouns)
+keeps only singular matches if it finds any in the visible scope for that slot.
+An unreachable or refused singular match cannot cause a retry with plural names.
+
 ### Two-object rules with at most one plural slot
 
 This covers two singular slots and either orientation of one singular and

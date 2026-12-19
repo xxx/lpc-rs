@@ -225,6 +225,11 @@ Unmodified slots require reachability. Each capture keeps its own policy, so
 neither names nor argument layouts, and never bypasses living or permission
 checks. Other modifiers, including combined/repeated suffixes, are unsupported.
 
+With `give chips to bob`, a bag named `chips` takes precedence over objects
+named `chip` whose plural is `chips`. The parser prefers singular matches for
+each unnumbered phrase before testing reachability or calling `direct_` and
+`indirect_`. Refusing the bag leaves the other objects alone.
+
 `can_` sees unresolved object slots as `0` (`nil` in distinct mode). For this
 two-object rule, `direct_` and `indirect_` receive both individual objects.
 The parser checks pairs in scope order, asking direct before indirect and

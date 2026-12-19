@@ -172,7 +172,7 @@ impl<V: Vocabulary> Resolver<V> {
         let plural_expected = numeral.is_some_and(|n| n > 1 || n == 0);
         let match_all = numeral == Some(0);
         let mut candidates = Vec::new();
-        let mut any_plural = false;
+        let mut bare_plurals = Vec::new();
         for candidate in 0..self.lexicons.len() {
             if living_only && !self.vocabulary.is_living(candidate) {
                 continue;
@@ -184,9 +184,19 @@ impl<V: Vocabulary> Resolver<V> {
                 .named(candidate, rest, plural_expected, match_all, &defaults)
                 .await?
             {
-                any_plural |= plural;
-                candidates.push(candidate);
+                if numeral.is_none() && plural {
+                    bare_plurals.push(candidate);
+                } else {
+                    candidates.push(candidate);
+                }
             }
+        }
+        // A plural alias on another object must never turn a singular request into "all".
+        if candidates.is_empty() && !bare_plurals.is_empty() {
+            return Ok(Some(Resolved::Items {
+                numeral: 0,
+                candidates: bare_plurals,
+            }));
         }
         if candidates.is_empty()
             && (!living_only
@@ -196,9 +206,8 @@ impl<V: Vocabulary> Resolver<V> {
         {
             return Ok(None);
         }
-        let numeral = numeral.unwrap_or(if any_plural { 0 } else { 1 });
         Ok(Some(Resolved::Items {
-            numeral,
+            numeral: numeral.unwrap_or(1),
             candidates,
         }))
     }
@@ -337,6 +346,52 @@ mod tests {
             resolve(scene(), Kind::Items, "swords").await,
             items(0, &[0, 1])
         );
+    }
+
+    fn chips() -> Fake {
+        let mut fake = Fake::new(vec![
+            lists(&["chip"], &["chips"], &["silicon"]),
+            lists(&["chips"], &["bags"], &["organic"]),
+            lists(&["chip"], &["chips"], &["silicon"]),
+            lists(&["chips"], &["bags"], &["organic"]),
+        ]);
+        fake.defaults.all_word = Some("all".to_owned());
+        fake
+    }
+
+    #[tokio::test]
+    async fn a_bare_noun_prefers_all_singular_matches_in_scope_order() {
+        assert_eq!(
+            resolve(chips(), Kind::Items, "chips").await,
+            items(1, &[1, 3])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plural_still_selects_every_match_when_no_singular_fits() {
+        assert_eq!(
+            resolve(chips(), Kind::Items, "silicon chips").await,
+            items(0, &[0, 2])
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_plural_quantities_still_use_the_plural_ids() {
+        assert_eq!(
+            resolve(chips(), Kind::Items, "2 chips").await,
+            items(2, &[0, 2])
+        );
+        assert_eq!(
+            resolve(chips(), Kind::Items, "all chips").await,
+            items(0, &[0, 2])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_living_capture_prefers_singulars_among_livings_only() {
+        let mut fake = chips();
+        fake.living = vec![true, false, true, true];
+        assert_eq!(resolve(fake, Kind::Living, "chips").await, items(1, &[3]));
     }
 
     #[tokio::test]

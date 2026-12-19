@@ -80,6 +80,10 @@ ordinal/count selection and also governs phrases such as `all`.
 Only the single `:v` suffix is supported. Modifiers on `WRD`/`STR`, other
 suffixes, and repeated/combined modifiers are errors.
 
+Object slots follow the [noun rules of `parse_command`](parse_command.md#nouns).
+For an unnumbered phrase, singular matches take precedence over plural matches.
+This happens before reachability checks and the `direct_` and `indirect_` calls.
+
 ### Text captures and split selection
 
 For `parse_add_rule("cast", "STR at STR")`, the line

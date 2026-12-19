@@ -5,6 +5,8 @@
  * on the recipient; can may live on the actor or verb object.
  * This file must not be installed as one verb object.
  * Name matching also needs vocabulary or id(), as in object.c and ../obj/player.c.
+ * For "give chips to bob", a singular "chips" match excludes plural-only
+ * matches before the parser asks direct_give_obj_to_liv about the gift.
  *
  * In the examples below, item_words and recipient_words are the noun phrases
  * as typed; can receives nil objects, while pair permissions receive both objects.
