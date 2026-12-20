@@ -315,6 +315,10 @@ impl Effect {
                     }
                     let space = &global_state.object_space;
                     let key = space.process_key(&owner);
+                    // Bootstrap owners need the same path cell a concurrent destruct will invalidate.
+                    if owner.physical.load(Ordering::Acquire) {
+                        owner.cell.get_or_init(|| space.cell_id(&key));
+                    }
                     if space.is_system_key(&key)
                         && !space
                             .lookup(&key)

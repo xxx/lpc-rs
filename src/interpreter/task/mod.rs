@@ -405,6 +405,17 @@ impl<const STACKSIZE: usize> Task<STACKSIZE> {
         }
 
         self.reset();
+        // A dequeued timer can lose its owner before initialization, dispatch or a retry.
+        if live.is_some()
+            && self
+                .context
+                .call_out_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.is_live(&self.context.txn))
+        {
+            return Ok(None);
+        }
+
         self.stack.cleanup_target =
             matches!(seed.entry, SeedEntry::CleanUp).then(|| seed.process.clone());
 

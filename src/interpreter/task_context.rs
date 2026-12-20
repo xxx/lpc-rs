@@ -218,6 +218,9 @@ pub struct TaskContext {
     //       The process in the call frame is more accurate, and this probably should be removed.
     pub process: Arc<Process>,
 
+    /// The scheduling object can differ from both the pointer owner and its receiver.
+    pub(crate) call_out_owner: Option<Arc<Process>>,
+
     /// System identities and pinned permission code while preparing recompilation.
     pub(crate) system_view: Option<Arc<crate::interpreter::vm::system_recompile::SystemView>>,
 
@@ -268,6 +271,7 @@ impl TaskContext {
             global_state,
             process: process.into(),
             result: TaskResult::new(),
+            call_out_owner: None,
             system_view: None,
             entry_player: ArcSwapAny::from(this_player.clone()),
             this_player: ArcSwapAny::from(this_player),
@@ -843,6 +847,7 @@ impl TaskContext {
             global_state: self.global_state.clone(),
             process: self.process.clone(),
             result: TaskResult::new(),
+            call_out_owner: self.call_out_owner.clone(),
             system_view: self.system_view.clone(),
             this_player: ArcSwapAny::from(player),
             entry_player: ArcSwapAny::from(self.entry_player.load_full()),

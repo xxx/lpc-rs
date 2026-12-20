@@ -1011,6 +1011,7 @@ pub(crate) async fn resolve_pointer_call(
     passed: &[LpcRef],
     seat: Arc<Process>,
     this_player: Option<Arc<Process>>,
+    call_out_owner: Option<&Process>,
 ) -> Result<Option<ResolvedCall>> {
     let mut body = ResolvePointerCallBody {
         gs,
@@ -1018,6 +1019,7 @@ pub(crate) async fn resolve_pointer_call(
         passed,
         seat,
         this_player,
+        call_out_owner,
         txn: None,
         resolved: None,
     };
@@ -1034,6 +1036,7 @@ struct ResolvePointerCallBody<'a> {
     passed: &'a [LpcRef],
     seat: Arc<Process>,
     this_player: Option<Arc<Process>>,
+    call_out_owner: Option<&'a Process>,
     txn: Option<TxnHandle>,
     resolved: Option<ResolvedCall>,
 }
@@ -1080,6 +1083,14 @@ impl AttemptBody for ResolvePointerCallBody<'_> {
         let txn = TxnHandle::new(Transaction::new(live.inner.clone()));
         txn.with(|txn| txn.set_origin(&self.seat, "resolve_callback"));
         self.txn = Some(txn.clone());
+
+        if self
+            .call_out_owner
+            .is_some_and(|owner| !owner.is_live(&txn))
+        {
+            self.resolved = None;
+            return Ok(None);
+        }
 
         // The verdict and the create commit together: the apply joins this
         // attempt's transaction.

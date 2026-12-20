@@ -27,6 +27,13 @@ such function, removes the call out, repeating or not; a firing that ran and
 threw leaves a repeating call out repeating. Either error goes to the master's
 `error_handler`.
 
+Destroying the object that called `call_out` cancels its timers, including a
+firing already dispatched for execution. If destruction commits first, the
+driver discards the firing's uncommitted effects and skips the callback on
+retry. Cancellation does not invoke `error_handler`. If the scheduling object
+remains live, errors caused by a destroyed function pointer owner or
+receiver still reach the master.
+
 Recompilation preserves the schedule and repeat interval. A named callback uses
 the corresponding compatible function in the updated receiver; a removed or
 incompatible definition fails when it fires. An anonymous callback keeps its

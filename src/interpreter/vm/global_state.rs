@@ -224,6 +224,16 @@ impl GlobalState {
         passed: &[LpcRef],
         this_player: Option<Arc<Process>>,
     ) -> Result<Option<PreparedCall>> {
+        self.prepare_callback(ptr, passed, this_player, None).await
+    }
+
+    pub(super) async fn prepare_callback(
+        self: &Arc<Self>,
+        ptr: &FunctionPtr,
+        passed: &[LpcRef],
+        this_player: Option<Arc<Process>>,
+        call_out_owner: Option<&Arc<Process>>,
+    ) -> Result<Option<PreparedCall>> {
         // The context only needs a live object to sit in until the receiver is known.
         let seat = ptr.owner.upgrade().or_else(|| match &ptr.address {
             FunctionAddress::Local(receiver, _) => receiver.upgrade(),
@@ -235,8 +245,15 @@ impl GlobalState {
                 ptr
             ));
         };
-        let Some(resolved) =
-            resolve_pointer_call(self, ptr, passed, seat.clone(), this_player.clone()).await?
+        let Some(resolved) = resolve_pointer_call(
+            self,
+            ptr,
+            passed,
+            seat.clone(),
+            this_player.clone(),
+            call_out_owner.map(Arc::as_ref),
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -250,6 +267,7 @@ impl GlobalState {
             template.set_this_player(this_player.clone());
             let mut ctx = template.into_task_context(process.clone());
             ctx.callers = callers.clone();
+            ctx.call_out_owner = call_out_owner.cloned();
             if let Err(e) = Task::<MAX_CALL_STACK_SIZE>::initialize_process(ctx).await {
                 let template = TaskTemplate::from(self.clone());
                 report_runtime_error(&e, Some(process.clone()), template).await;
@@ -262,6 +280,7 @@ impl GlobalState {
         template.upvalue_ptrs = Some(ptr.upvalue_ptrs.clone());
         let mut context = template.into_task_context(process.clone());
         context.callers = callers;
+        context.call_out_owner = call_out_owner.cloned();
         Ok(Some(PreparedCall {
             context,
             entry: crate::interpreter::task::SeedEntry::Callback {
@@ -531,7 +550,7 @@ mod tests {
     /// `ptr` resolved for a call with no arguments, seated in its owner.
     async fn resolve(gs: &Arc<GlobalState>, ptr: &FunctionPtr) -> Result<Option<ResolvedCall>> {
         let seat = ptr.owner.upgrade().expect("a live owner");
-        resolve_pointer_call(gs, ptr, &[], seat, None).await
+        resolve_pointer_call(gs, ptr, &[], seat, None, None).await
     }
 
     /// The receiver `ptr` resolves to.
