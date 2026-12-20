@@ -114,8 +114,7 @@ pub struct Process {
     /// transactional: setting it twice is harmless.
     pub parser_ready: OnceLock<()>,
 
-    /// The object-space cell this process lives under, known once it is
-    /// inserted or destructed transactionally.
+    /// The path cell shared by transactional placement, timer dispatch and destruction.
     pub cell: OnceLock<VarId>,
 
     /// Physical bootstrap objects may have no value in their path cell.

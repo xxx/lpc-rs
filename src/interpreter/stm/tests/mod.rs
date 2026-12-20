@@ -697,6 +697,7 @@ fn callback_resolution_reports_attempt_metadata_and_drains_compilation_time() {
         passed: &[],
         seat,
         this_player: None,
+        call_out_owner: None,
         txn: None,
         resolved: None,
     };

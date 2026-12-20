@@ -44,6 +44,7 @@ impl TaskTemplate {
             global_state: self.global_state,
             process,
             result: TaskResult::new(),
+            call_out_owner: None,
             system_view: None,
             entry_player: ArcSwapAny::from(self.this_player.load_full()),
             this_player: self.this_player,

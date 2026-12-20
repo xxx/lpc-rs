@@ -10,6 +10,10 @@ use crate::interpreter::{
 };
 
 #[cfg(test)]
+#[path = "call_out_destruction_tests.rs"]
+mod destruction_tests;
+
+#[cfg(test)]
 #[path = "call_out_player_tests.rs"]
 mod player_tests;
 
@@ -33,9 +37,14 @@ impl GlobalState {
                 return;
             };
 
-            let prepared = match func {
-                Ok(ptr) => global_state.prepare_function_ptr(&ptr, &[], None).await,
-                Err(e) => Err(e),
+            let prepared = match (&owner, func) {
+                (None, _) => Ok(None),
+                (Some(owner), Ok(ptr)) => {
+                    global_state
+                        .prepare_callback(&ptr, &[], None, Some(owner))
+                        .await
+                }
+                (_, Err(e)) => Err(e),
             };
             let prepared = match prepared {
                 Ok(Some(prepared)) => prepared,
