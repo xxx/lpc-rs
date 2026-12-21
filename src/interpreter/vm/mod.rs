@@ -22,6 +22,7 @@ use crate::{
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 
 mod clean_up;
+pub(crate) mod gc_requests;
 mod initiate_login;
 mod object_initializers;
 mod preload;
@@ -120,6 +121,7 @@ impl Vm {
         let mut exit_code = 0;
         let gc_interval = self.global_state.config.gc_interval;
         // `interval` panics on a zero period; a disabled collector is gated off at the arm.
+        let mut gc_tasks = tokio::task::JoinSet::new();
         let mut gc_ticks = tokio::time::interval(Duration::from_secs(gc_interval.max(1)));
         gc_ticks.tick().await;
         let clean_up_interval = self.global_state.config.clean_up_interval;
@@ -151,9 +153,21 @@ impl Vm {
                     info!("SIGTERM received... shutting down");
                     break;
                 }
-                _ = gc_ticks.tick(), if gc_interval > 0 => {
+                Some(result) = gc_tasks.join_next(), if !gc_tasks.is_empty() => {
+                    if let Err(error) = result {
+                        self.global_state.gc_requests.finish(gc_requests::Status::Failed);
+                        error!("GC task failed: {error}");
+                    }
+                }
+                _ = self.global_state.gc_requests.ready.notified(), if gc_tasks.is_empty() => {
+                    let state = self.global_state.clone();
+                    if state.gc_requests.start_batch() {
+                        gc_tasks.spawn(async move { state.run_requested_gc().await; });
+                    }
+                }
+                _ = gc_ticks.tick(), if gc_interval > 0 && gc_tasks.is_empty() => {
                     let global_state = self.global_state.clone();
-                    tokio::spawn(async move {
+                    gc_tasks.spawn(async move {
                         match global_state.gc_when_quiet(20, Duration::from_millis(100)).await {
                             Ok(Ok(_)) => {},
                             Ok(Err(refused)) => debug!("gc pass skipped this period: {refused}"),
@@ -208,6 +222,7 @@ impl Vm {
         }
 
         // Only the VM shuts down on its own. Everything else shuts down only at the behest of the VM.
+        gc_tasks.shutdown().await;
         cleanup_tasks.shutdown().await;
         while cache_tasks.join_next().await.is_some() {}
         self.shutdown().await?;

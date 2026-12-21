@@ -1679,6 +1679,7 @@ dependencies = [
  "lpc-rs-core",
  "lpc-rs-errors",
  "lpc-rs-function-support",
+ "lpc-rs-jemalloc",
  "lpc-rs-telnet",
  "lpc-rs-utils",
  "lru",
@@ -1782,6 +1783,13 @@ dependencies = [
  "readonly",
  "tracing",
  "ustr",
+]
+
+[[package]]
+name = "lpc-rs-jemalloc"
+version = "0.1.0"
+dependencies = [
+ "jemalloc-sys",
 ]
 
 [[package]]

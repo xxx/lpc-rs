@@ -50,6 +50,7 @@ pub(crate) mod function_name;
 pub(crate) mod function_object;
 pub(crate) mod function_signature;
 pub(crate) mod functions;
+pub(crate) mod garbage_collection;
 pub(crate) mod get_char;
 pub(crate) mod get_dir;
 pub(crate) mod has_key;
@@ -1406,6 +1407,14 @@ efuns! {
         arity: 2,
         args: [LpcType::String(false), LpcType::String(false)],
     },
+    request_garbage_collection [async in garbage_collection] => {
+        returns: LpcType::Int(false),
+    },
+    query_garbage_collection [in garbage_collection] => {
+        returns: LpcType::Mapping(false),
+        arity: 1,
+        args: [LpcType::Int(false)],
+    },
 
 }
 
@@ -1800,6 +1809,8 @@ mod tests {
                 "rusage",
                 "object_memory_info",
                 "syntax_tree",
+                "request_garbage_collection",
+                "query_garbage_collection",
             ]
         );
     }

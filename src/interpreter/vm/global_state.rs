@@ -98,6 +98,8 @@ pub struct GlobalState {
     /// Every live connection; the loop registers and removes itself.
     pub registry: crate::interpreter::vm::binding::Registry,
 
+    pub(crate) gc_requests: super::gc_requests::GcRequests,
+
     pub(crate) updates: super::object_update::Updates,
 
     /// Pure compiled patterns shared by regex efuns, outside transactional state.
@@ -135,6 +137,7 @@ impl GlobalState {
             booted_at: std::time::SystemTime::now(),
             started_at: std::time::Instant::now(),
             registry: Default::default(),
+            gc_requests: Default::default(),
             updates: Default::default(),
             regex_cache: Default::default(),
             editor_saves: stm::VarId::new(),
