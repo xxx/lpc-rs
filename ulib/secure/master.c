@@ -191,6 +191,14 @@ int valid_recompile(object prototype, object caller, string program) {
 }
 
 /**
+ * Explicit GC may pause the game. Only periodic collection is enabled here.
+ * The driver supplies the requesting object and the file defining the call.
+ */
+int valid_garbage_collection(object caller, string program) {
+    return 0;
+}
+
+/**
  * Authorise the LPC shutdown efun for caller, whose code is defined by program.
  * Return 0 to refuse in-game shutdown; ulib has no privileged administrator.
  * Host signals such as Ctrl-C do not ask this permission and still perform

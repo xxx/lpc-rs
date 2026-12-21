@@ -66,6 +66,8 @@ pub const VALID_VARIABLE_INFO: &str = "valid_variable_info";
 pub const VALID_STORE_VARIABLE: &str = "valid_store_variable";
 /// Master apply: whether the calling object may shadow another (`doc/apply/master/query_allow_shadow.md`).
 pub const QUERY_ALLOW_SHADOW: &str = "query_allow_shadow";
+/// Master apply: authorizes an explicit garbage collection request.
+pub const VALID_GARBAGE_COLLECTION: &str = "valid_garbage_collection";
 /// Master apply: whether the calling code may `shutdown` (`doc/apply/master/valid_shutdown.md`).
 pub const VALID_SHUTDOWN: &str = "valid_shutdown";
 /// Master apply: whether the caller may recompile a prototype and its live clones.

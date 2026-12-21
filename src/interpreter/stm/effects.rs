@@ -176,6 +176,11 @@ pub(crate) enum Effect {
         code: i32,
     },
 
+    GarbageCollection {
+        id: i64,
+        caller: std::sync::Weak<Process>,
+    },
+
     /// Start authorized recompilation only after the requesting attempt commits.
     ObjectUpdate(Arc<crate::interpreter::vm::object_update::UpdateRequest>),
 
@@ -390,6 +395,7 @@ impl Effect {
                 }
             }
             Self::EditorSave(delivery) => delivery.flush().await,
+            Self::GarbageCollection { id, caller } => global_state.gc_requests.enqueue(id, caller),
             Self::ObjectUpdate(request) => {
                 let id = request.id;
                 global_state.updates.enqueue(request.clone());
@@ -583,6 +589,9 @@ impl std::fmt::Debug for Effect {
             Self::EditorSave(_) => f.write_str("EditorSave"),
             Self::WriteBytes { path, .. } => f.debug_tuple("WriteBytes").field(path).finish(),
             Self::ReplaceChars { path, .. } => f.debug_tuple("ReplaceChars").field(path).finish(),
+            Self::GarbageCollection { id, .. } => {
+                f.debug_tuple("GarbageCollection").field(id).finish()
+            }
             Self::Shutdown { code } => f.debug_tuple("Shutdown").field(code).finish(),
             Self::ObjectUpdate(request) => {
                 f.debug_tuple("ObjectUpdate").field(&request.id).finish()

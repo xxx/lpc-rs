@@ -1,0 +1,10 @@
+[package]
+name = "lpc-rs-jemalloc"
+description = "Safe jemalloc page purge for lpc-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+jemalloc-sys = "0.5.4"

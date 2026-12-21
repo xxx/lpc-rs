@@ -86,6 +86,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = "0.5.4"
 jemalloc-ctl = "0.5.4"
+lpc-rs-jemalloc = { path = "./lpc-rs-jemalloc" }
 
 [target.'cfg(all(unix, not(any(target_os = "redox", target_os = "fuchsia", target_os = "solaris", target_os = "haiku"))))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["resource"] }
@@ -167,6 +168,7 @@ members = [
     "lpc-rs-driver",
     "lpc-rs-errors",
     "lpc-rs-function-support",
+    "lpc-rs-jemalloc",
     "lpc-rs-lpcc",
     "lpc-rs-lsp",
     "lpc-rs-telnet",
