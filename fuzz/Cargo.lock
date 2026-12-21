@@ -895,6 +895,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -971,7 +980,7 @@ dependencies = [
  "ascii-canvas",
  "bit-set",
  "ena",
- "itertools",
+ "itertools 0.15.0",
  "lalrpop-util",
  "petgraph",
  "pico-args",
@@ -1094,7 +1103,7 @@ dependencies = [
  "imbl",
  "indexmap",
  "indextree",
- "itertools",
+ "itertools 0.16.0",
  "jemalloc-ctl",
  "jemallocator",
  "lalrpop",
@@ -1172,7 +1181,7 @@ name = "lpc-rs-function-support"
 version = "0.1.0"
 dependencies = [
  "derive_builder",
- "itertools",
+ "itertools 0.16.0",
  "lpc-rs-asm",
  "lpc-rs-core",
  "lpc-rs-errors",
