@@ -17,7 +17,7 @@ lpc-rs-errors = { version = "0.1", path = "../lpc-rs-errors" }
 lpc-rs-utils = { version = "0.1", path = "../lpc-rs-utils" }
 
 derive_builder = "0.20.2"
-itertools = "0.15.0"
+itertools = "0.16.0"
 readonly = "0.2.14"
 tracing = "~0.1.44"
 
