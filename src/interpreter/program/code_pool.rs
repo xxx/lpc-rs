@@ -10,10 +10,14 @@ use lpc_rs_errors::{LpcError, Result};
 use lpc_rs_function_support::{constant::LpcConstant, program_function::ProgramFunction};
 use parking_lot::Mutex;
 
-/// Shares completed code without retaining it or bypassing compilation.
+use super::{FunctionScope, Program};
+
+/// Shares completed code and inherited scopes without keeping them alive.
 #[derive(Debug, Default)]
 pub struct CodePool {
     entries: Mutex<Entries>,
+    #[cfg(test)]
+    before_scope_replacement: Option<std::sync::Barrier>,
 }
 
 /// A declaration region in the coordinates used by a function's code.
@@ -33,10 +37,39 @@ struct PublishedCode {
 #[derive(Debug, Default)]
 struct Entries {
     functions: HashMap<u64, Vec<PublishedCode>>,
+    scopes: HashMap<Arc<LpcPath>, Weak<FunctionScope>>,
     publications: usize,
 }
 
 impl CodePool {
+    pub(crate) fn parent_scope(&self, parent: &Program) -> Arc<FunctionScope> {
+        let scope = FunctionScope::for_parent(parent);
+        let mut state = self.entries.lock();
+        let mut slot = state.scopes.entry(parent.filename.clone()).or_default();
+        while let Some(old) = slot.upgrade() {
+            let checked = slot.clone();
+            drop(state);
+            if *old == scope {
+                return old;
+            }
+            drop(old);
+            #[cfg(test)]
+            if let Some(barrier) = &self.before_scope_replacement {
+                barrier.wait();
+            }
+
+            // Only a concurrent replacement needs another comparison.
+            state = self.entries.lock();
+            slot = state.scopes.entry(parent.filename.clone()).or_default();
+            if slot.ptr_eq(&checked) {
+                break;
+            }
+        }
+        let published = Arc::new(scope);
+        *slot = Arc::downgrade(&published);
+        published
+    }
+
     pub(crate) fn publish(
         &self,
         code: ProgramFunction,
@@ -95,6 +128,7 @@ impl CodePool {
         let mut state = self.entries.lock();
         state.publications = state.publications.wrapping_add(1);
         if state.publications.is_multiple_of(256) {
+            state.scopes.retain(|_, scope| scope.strong_count() != 0);
             state.functions.retain(|_, bucket| {
                 bucket.retain(|code| code.code.strong_count() != 0);
                 !bucket.is_empty()
@@ -307,6 +341,43 @@ mod tests {
             )];
             assert!(CodePool::default().publish(code, Arc::default()).is_err());
         }
+    }
+
+    #[test]
+    fn concurrent_compilers_share_the_replacement_for_a_live_scope() {
+        let pool = CodePool {
+            before_scope_replacement: Some(std::sync::Barrier::new(2)),
+            ..CodePool::default()
+        };
+        let mut parent = Program::new("/parent.c");
+        let previous = pool.parent_scope(&parent);
+        parent
+            .unmangled_functions
+            .insert("f".into(), function(1.0).into());
+
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| pool.parent_scope(&parent));
+            let replacement = pool.parent_scope(&parent);
+            assert_ne!(previous, replacement);
+            assert!(Arc::ptr_eq(&replacement, &peer.join().unwrap()));
+        });
+    }
+
+    #[test]
+    fn pruning_releases_unused_scope_entries_but_keeps_live_ones() {
+        let pool = CodePool::default();
+        let parent = Program::new("/parent.c");
+        let retained = pool.parent_scope(&parent);
+        let other = pool.parent_scope(&Program::new("/temporary.c"));
+        let weak = Arc::downgrade(&other);
+        drop(other);
+        assert!(weak.upgrade().is_none());
+
+        for _ in 0..256 {
+            pool.publish(function(7.0), Arc::default()).unwrap();
+        }
+        assert_eq!(pool.entries.lock().scopes.len(), 1);
+        assert!(Arc::ptr_eq(&retained, &pool.parent_scope(&parent)));
     }
 
     #[test]

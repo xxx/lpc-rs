@@ -402,7 +402,7 @@ impl CodegenWalker {
 
         let inherits = std::mem::take(&mut self.context.inherits);
         let direct_inherits = inherits.iter().map(|p| p.filename.clone()).collect();
-        let parent_scopes = inherits.iter().map(|p| p.function_scope.clone()).collect();
+        let mut parent_scopes = Vec::with_capacity(inherits.len());
         let mut inherited_function_scopes = HashMap::new();
         let mut linker = ProgramLinker::new(num_globals);
         let mut functions: IndexMap<ustr::Ustr, Function, ahash::RandomState> = IndexMap::default();
@@ -416,8 +416,9 @@ impl CodegenWalker {
                     .iter()
                     .map(|(path, scope)| (path.clone(), scope.clone())),
             );
-            inherited_function_scopes
-                .insert(parent.filename.clone(), parent.function_scope.clone());
+            let scope = self.context.code_pool.parent_scope(&parent);
+            inherited_function_scopes.insert(parent.filename.clone(), scope.clone());
+            parent_scopes.push(scope);
             functions.extend(parent.functions(&mut linker)?);
             for (&name, function) in parent.functions.iter() {
                 if function.private() || function.hidden() {
@@ -465,15 +466,15 @@ impl CodegenWalker {
         global_variable_info.dedup_by_key(|variable| variable.slot);
         global_variables.extend(own_symbols);
 
-        let unmangled_functions = functions
+        let mut unmangled_functions = functions
             .values()
             .filter(|f| !f.is_closure())
             .map(|f| (f.prototype.name.to_string(), f.clone()))
             .collect::<IndexMap<_, _, ahash::RandomState>>();
+        unmangled_functions.shrink_to_fit();
         let dispatch = dispatch_table(&functions, &frozen_dispatch);
         let function_scope = Arc::new(FunctionScope::new(
             &filename,
-            &unmangled_functions,
             parent_scopes,
             std::mem::take(&mut self.context.inherit_names),
         ));
@@ -5496,6 +5497,18 @@ mod tests {
 
             assert_eq!(walker_init_instructions(&mut walker), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn unmangled_index_releases_spare_capacity() {
+        let walker = walk_prog("void one() {} void two() {} void three() {}").await;
+        let names = walker.into_program().unwrap().unmangled_functions;
+
+        let mut untrimmed = IndexMap::<_, _, ahash::RandomState>::default();
+        for (name, function) in names.iter() {
+            untrimmed.insert(name.clone(), function.clone());
+        }
+        assert!(names.capacity() < untrimmed.capacity());
     }
 
     mod test_visit_function_def {

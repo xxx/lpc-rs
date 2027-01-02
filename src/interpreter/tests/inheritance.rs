@@ -110,6 +110,42 @@ mod shared_code {
     }
 
     #[tokio::test]
+    async fn inherited_calls_keep_their_aliases_when_the_parent_is_edited() {
+        let root = lib_holding(
+            "shared-scope-edits",
+            &[
+                ("one.c", "int value() { return 1; }"),
+                ("two.c", "int value() { return 2; }"),
+                (
+                    "middle.c",
+                    r#"inherit "/one" a; inherit "/two" b;
+                    int which() { return call_inherited("a::value"); }"#,
+                ),
+            ],
+        );
+        let vm = Vm::new(temp_lib_config(&root));
+        let load = |name| vm.initialize_process_from_code(name, r#"inherit "/middle";"#);
+        let old = load("/old.c").await.unwrap().context.process;
+        let twin = load("/twin.c").await.unwrap().context.process;
+        let scope = |ob: &Process| {
+            let program = ob.initial_program();
+            program.inherited_function_scopes[&program.direct_inherits[0]].clone()
+        };
+        assert!(Arc::ptr_eq(&scope(&old), &scope(&twin)));
+
+        std::fs::write(
+            root.join("middle.c"),
+            r#"inherit "/one" b; inherit "/two" a;
+            int which() { return call_inherited("a::value"); }"#,
+        )
+        .unwrap();
+        let new = load("/new.c").await.unwrap().context.process;
+        assert!(!Arc::ptr_eq(&scope(&old), &scope(&new)));
+        assert_eq!(call(&vm, &old, "which").await, LpcRef::from(1));
+        assert_eq!(call(&vm, &new, "which").await, LpcRef::from(2));
+    }
+
+    #[tokio::test]
     async fn source_and_header_edits_preserve_live_descendants() {
         let root = lib_holding(
             "shared-inheritance-edits",
