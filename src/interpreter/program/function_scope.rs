@@ -1,10 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
-use indexmap::IndexMap;
 use lpc_rs_core::{EFUN, lpc_path::LpcPath, mangle::Mangle};
 use ustr::{Ustr, ustr};
 
-use super::Function;
+use super::Program;
 
 /// Function names and inherit aliases as seen by one defining program.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,7 +44,6 @@ impl FunctionScope {
 
     pub(crate) fn new(
         filename: &LpcPath,
-        functions: &IndexMap<String, Function, ahash::RandomState>,
         inherits: Vec<Arc<Self>>,
         inherit_names: HashMap<String, usize>,
     ) -> Self {
@@ -54,7 +52,21 @@ impl FunctionScope {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(|name| ustr(name.strip_suffix(".c").unwrap_or(name))),
-            functions: functions
+            functions: HashMap::new(),
+            inherits: inherits.into_boxed_slice(),
+            inherit_names,
+        }
+    }
+
+    /// Only a child needs this source's name map to resolve inherited calls.
+    pub(super) fn for_parent(parent: &Program) -> Self {
+        let scope = &parent.function_scope;
+        Self {
+            basename: scope.basename,
+            inherits: scope.inherits.clone(),
+            inherit_names: scope.inherit_names.clone(),
+            functions: parent
+                .unmangled_functions
                 .iter()
                 .map(|(name, function)| {
                     (
@@ -63,8 +75,6 @@ impl FunctionScope {
                     )
                 })
                 .collect(),
-            inherits: inherits.into_boxed_slice(),
-            inherit_names,
         }
     }
 
@@ -102,8 +112,50 @@ impl FunctionScope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::memory::Size;
+    use crate::{
+        compiler::Compiler,
+        interpreter::memory::Size,
+        test_support::{lib_holding, temp_lib_config},
+    };
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn only_ancestors_keep_a_name_map_and_diamonds_share_it() {
+        let root = lib_holding(
+            "function-scope-diamond",
+            &[
+                (
+                    "base.c",
+                    "int f() { return 1; } private int secret() { return 2; }",
+                ),
+                ("left.c", r#"inherit "/base";"#),
+                ("right.c", r#"inherit "/base";"#),
+            ],
+        );
+        let compiler = Compiler::new(temp_lib_config(&root));
+        let program = compiler
+            .compile_string(
+                "/child.c",
+                r#"inherit "/left"; inherit "/right"; int f() { return 3; }"#,
+            )
+            .await
+            .unwrap()
+            .program;
+
+        let root = &program.function_scope;
+        assert_eq!(root.functions.capacity(), 0);
+        let left = &root.inherits[0].inherits[0];
+        let right = &root.inherits[1].inherits[0];
+        assert!(Arc::ptr_eq(left, right));
+        assert!(left.functions["f"].is_some());
+        assert_eq!(left.functions["secret"], None);
+        assert!(
+            program
+                .inherited_function_scopes
+                .values()
+                .any(|s| Arc::ptr_eq(s, left))
+        );
+    }
 
     #[test]
     fn repeated_parent_scopes_count_references_without_counting_the_parent_twice() {
