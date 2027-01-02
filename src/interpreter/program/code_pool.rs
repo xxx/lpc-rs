@@ -44,28 +44,30 @@ struct Entries {
 impl CodePool {
     pub(crate) fn parent_scope(&self, parent: &Program) -> Arc<FunctionScope> {
         let scope = FunctionScope::for_parent(parent);
-        let mut checked = Weak::new();
-        loop {
-            let mut state = self.entries.lock();
-            let slot = state.scopes.entry(parent.filename.clone()).or_default();
-            // A concurrent compiler can replace this generation while we compare outside the lock.
-            if slot.strong_count() == 0 || slot.ptr_eq(&checked) {
-                let published = Arc::new(scope);
-                *slot = Arc::downgrade(&published);
-                return published;
-            }
-            checked = slot.clone();
+        let mut state = self.entries.lock();
+        let mut slot = state.scopes.entry(parent.filename.clone()).or_default();
+        while let Some(old) = slot.upgrade() {
+            let checked = slot.clone();
             drop(state);
-            if let Some(old) = checked.upgrade()
-                && *old == scope
-            {
+            if *old == scope {
                 return old;
             }
+            drop(old);
             #[cfg(test)]
             if let Some(barrier) = &self.before_scope_replacement {
                 barrier.wait();
             }
+
+            // Only a concurrent replacement needs another comparison.
+            state = self.entries.lock();
+            slot = state.scopes.entry(parent.filename.clone()).or_default();
+            if slot.ptr_eq(&checked) {
+                break;
+            }
         }
+        let published = Arc::new(scope);
+        *slot = Arc::downgrade(&published);
+        published
     }
 
     pub(crate) fn publish(
